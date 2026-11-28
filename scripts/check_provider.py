@@ -2,7 +2,9 @@
 
 `check_provider.py --base <ref>` compares HEAD with the merge base of `<ref>` and prints one
 line per failure on stderr. `check_provider.py --print-codeowners` prints the CODEOWNERS file
-that the OWNERS files imply. Neither runs provider code.
+that the OWNERS files imply. Neither runs provider code. A pull request does not have to update
+CODEOWNERS: every provider pull request would then change the same file and conflict with every
+other open one, so CODEOWNERS is regenerated on `main` after merges instead.
 """
 
 import argparse
@@ -258,17 +260,6 @@ def check_owners(root: Path, provider: str) -> list[str]:
     return [f"{provider}: OWNERS is missing or lists no handle"]
 
 
-def check_codeowners(root: Path) -> list[str]:
-    path = root / CODEOWNERS
-    current = path.read_text() if path.is_file() else ""
-    if current == codeowners(root):
-        return []
-    return [
-        "CODEOWNERS is out of date; "
-        f"run scripts/check_provider.py --print-codeowners > {CODEOWNERS}"
-    ]
-
-
 def check_folder(
     root: Path, base: str, provider: str, policy: dict, shared: list[str], owned: bool = False
 ) -> list[str]:
@@ -338,7 +329,7 @@ def run_checks(
     owned = cloud_owned(root)
     for provider in folders:
         failures += check_folder(root, base, provider, policy, shared, provider in owned)
-    return failures + check_codeowners(root), len(folders)
+    return failures, len(folders)
 
 
 def main() -> int:

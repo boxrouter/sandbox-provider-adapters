@@ -152,17 +152,24 @@ def test_owners_and_matching_codeowners_pass(repo: Repo) -> None:
     assert (outcome.code, outcome.stdout) == (0, OK)
 
 
-def test_stale_codeowners_fails(repo: Repo) -> None:
+def test_a_provider_pull_request_need_not_update_codeowners(repo: Repo) -> None:
     def change(r: Repo) -> None:
         bump_version(r)
         r.write(OWNERS, "@acme-dev @acme-ops\n")
 
     outcome = repo.check(change)
-    assert (outcome.code, outcome.stderr) == (
-        1,
-        "CODEOWNERS is out of date; "
-        "run scripts/check_provider.py --print-codeowners > .github/CODEOWNERS\n",
-    )
+    assert (outcome.code, outcome.stdout, outcome.stderr) == (0, OK, "")
+
+
+def test_print_codeowners_follows_the_owners_files(repo: Repo) -> None:
+    repo.write(OWNERS, "@acme-dev @acme-ops\n")
+    printed = subprocess.run(
+        [sys.executable, str(SCRIPT), "--root", str(repo.root), "--print-codeowners"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert printed == "* @boxrouter/maintainers\n/providers/acme/ @acme-dev @acme-ops\n"
 
 
 ENDPOINT = "providers/pingo/endpoint.yaml"

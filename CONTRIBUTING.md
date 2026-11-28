@@ -30,8 +30,9 @@ used (`source: usage`, no prices); see [Cost](https://github.com/boxrouter/sandb
 3. Run the SPS tester from `providers/<provider>/`, naming each credential field and the environment
    variable that holds it (as the template's README shows):
    `uv run --group tools sandbox-provider-spec test <provider> --credential <field>=<ENV_VAR>`.
-4. Open a pull request. Keep the change inside that provider's folder and regenerate
-   `.github/CODEOWNERS` as `scripts/check_provider.py` says.
+4. Open a pull request. Keep the change inside that provider's folder. Leave `.github/CODEOWNERS`
+   alone: it is regenerated from your `OWNERS` file after the merge, so open provider pull requests
+   do not conflict with each other.
 
 A provider's `vendor/` wheel is the SPS release its adapter was last tested with, for local tester
 runs only. The release never ships it: BoxRouter runs your adapter on the SPS release it deploys.
