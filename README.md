@@ -1,14 +1,14 @@
 # Sandbox provider adapters
 
 > [!NOTE]
-> **Sandbox providers are invited to contribute.** If you run a sandbox service, apply at <https://boxrouter.ai/providers>. We can write the adapter over your public API, or you can add one, or register your own SPS 1.0 server endpoint. [CONTRIBUTING.md](CONTRIBUTING.md) lists the steps from application to going live.
+> **Sandbox providers are invited to contribute.** If you run a sandbox service, apply at <https://boxrouter.ai/providers>. We can write the adapter over your public API, or you can add one, or register your own SPS 1.1 server endpoint. [CONTRIBUTING.md](CONTRIBUTING.md) lists the steps from application to going live.
 
-This repository holds contributed provider integrations for the [Sandbox Provider Spec](https://github.com/boxrouter/sandbox-provider-spec) (SPS). SPS defines the standard 1.0 interface and capability declarations for code execution sandboxes; this repository packages the provider implementations and releases them for tools and consumers that speak SPS.
+This repository holds contributed provider integrations for the [Sandbox Provider Spec](https://github.com/boxrouter/sandbox-provider-spec) (SPS). SPS defines the standard interface (Provider API 1.1) and capability declarations for code execution sandboxes; this repository packages the provider implementations and releases them for tools and consumers that speak SPS.
 
 Each provider has one folder under `providers/` in one of two forms:
 
-- **An adapter:** a Python package that implements the SPS 1.0 operations over the provider's own API.
-- **An endpoint:** an `endpoint.yaml` file that points to an SPS 1.0 HTTP server that the provider runs itself.
+- **An adapter:** a Python package that implements the SPS 1.1 operations over the provider's own API.
+- **An endpoint:** an `endpoint.yaml` file that points to an SPS 1.1 HTTP server that the provider runs itself.
 
 Every merge that changes a provider folder cuts a release containing the built Python wheels, the locked dependency requirements, and a combined `declarations.json` file for all providers.
 
@@ -31,6 +31,7 @@ sandbox-provider-adapters/
 ├── scripts/
 │   ├── check_provider.py
 │   ├── live_proxy.py
+│   ├── refresh_example_spec.py
 │   └── release.py
 ├── providers/
 │   ├── example/               # the template adapter, over a fake provider API

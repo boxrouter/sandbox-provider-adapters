@@ -35,8 +35,9 @@ used (`source: usage`, no prices); see [Cost](https://github.com/boxrouter/sandb
 
 A provider's `vendor/` wheel is the SPS release its adapter was last tested with, for local tester
 runs only. The release never ships it: BoxRouter runs your adapter on the SPS release it deploys.
-`providers/example/` carries the current release, so a copy starts current; replace the wheel with the
-newest release when you next update your adapter.
+`providers/example/` carries the newest release (`scripts/refresh_example_spec.py` moves it to each new
+release, daily), so a copy starts current; replace the wheel with the newest release when you next
+update your adapter.
 
 Never put test-account credentials in a pull request, commit, source file, log or review text.
 
@@ -85,7 +86,7 @@ royalty-free, irrevocable licence to use, modify, distribute and sublicense it. 
 to everyone under the PolyForm Shield License 1.0.0 as part of this repository (see
 [LICENSE](LICENSE)). If your employer owns the work, the employer must be the contributor.
 
-A provider that serves SPS 1.0 from its own API registers only its base URL, as
+A provider that serves SPS 1.1 from its own API registers only its base URL, as
 [Add a native endpoint](#add-a-native-endpoint) describes, and contributes no code.
 
 ## Developer Certificate of Origin
