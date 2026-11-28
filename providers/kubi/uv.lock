@@ -400,14 +400,14 @@ wheels = [
 
 [[package]]
 name = "sandbox-provider-spec"
-version = "0.5.190"
-source = { path = "vendor/sandbox_provider_spec-0.5.190-py3-none-any.whl" }
+version = "0.5.195"
+source = { path = "vendor/sandbox_provider_spec-0.5.195-py3-none-any.whl" }
 dependencies = [
     { name = "jsonschema" },
     { name = "pyyaml" },
 ]
 wheels = [
-    { filename = "sandbox_provider_spec-0.5.190-py3-none-any.whl", hash = "sha256:bc7086213d004b959a9e0d9b0c7ebb17aea88cceb03316f539517ff43bedf619" },
+    { filename = "sandbox_provider_spec-0.5.195-py3-none-any.whl", hash = "sha256:bbc3cc6b20c0d4d7e5c085112921213566812993dfbff17185673cce5f7299c7" },
 ]
 
 [package.optional-dependencies]
@@ -456,12 +456,12 @@ tools = [
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = "==0.28.1" },
-    { name = "sandbox-provider-spec", path = "vendor/sandbox_provider_spec-0.5.190-py3-none-any.whl" },
+    { name = "sandbox-provider-spec", path = "vendor/sandbox_provider_spec-0.5.195-py3-none-any.whl" },
 ]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = "==9.1.1" }]
-tools = [{ name = "sandbox-provider-spec", extras = ["http"], path = "vendor/sandbox_provider_spec-0.5.190-py3-none-any.whl" }]
+tools = [{ name = "sandbox-provider-spec", extras = ["http"], path = "vendor/sandbox_provider_spec-0.5.195-py3-none-any.whl" }]
 
 [[package]]
 name = "typing-extensions"

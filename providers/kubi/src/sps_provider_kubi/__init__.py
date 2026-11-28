@@ -19,6 +19,7 @@ account's API key. The adapter keeps nothing between calls:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -56,6 +57,7 @@ from sandbox_provider_spec.v1 import (
     Sandbox,
     SandboxPage,
     SpsError,
+    StoredArtifacts,
 )
 
 from sps_provider_kubi.facts import (
@@ -108,7 +110,11 @@ _CODES = {
     "UNSUPPORTED_CAPABILITY": "unsupported",
     "URL_NOT_ALLOWED": "invalid_request",
 }
-_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")  # Kubi exec's env names
+_ENV_MAX = 50  # names per exec
+_PENDING = {"queued", "running", "reconciling"}  # Kubi's operation statuses before an end
+_PROVIDER_FAULT = {"unavailable", "timeout", "provider_error"}  # codes that may be outcome unknown
+_BLOCKED = {"hold", "closing", "closed"}  # billing states in which Kubi refuses a start
 _RUNNING = {"provisioning", "starting", "running", "restarting"}
 _STOPPED = {"stopping", "stopped"}
 _ENDED = {"exited", "killed", "timed_out"}
@@ -134,6 +140,17 @@ def _exit_code(e: Mapping[str, Any]) -> int | None:
     return None
 
 
+def _check_env(env: Mapping[str, str]) -> None:
+    """Env names as Kubi exec takes them, for create-time env and a command's own alike."""
+    if len(env) > _ENV_MAX:
+        raise SpsError("invalid_request", f"env has at most {_ENV_MAX} names")
+    for key in env:
+        if not _ENV_KEY.fullmatch(key):
+            raise SpsError(
+                "invalid_request", f"env name {key!r} is not a shell name of up to 64 characters"
+            )
+
+
 class KubiProvider(Provider):
     """SPS 1.1 over Kubi's public screens API."""
 
@@ -156,6 +173,7 @@ class KubiProvider(Provider):
             transport=transport,
             timeout=httpx.Timeout(60.0, connect=10.0),
         )
+        self._ours: dict[str, bool] = {}  # sandbox id -> whether it has a create-time env file
 
     # -- transport ------------------------------------------------------------
 
@@ -171,7 +189,7 @@ class KubiProvider(Provider):
         code = _CODES.get(kubi) or _STATUS.get(resp.status_code, "provider_error")
         if kubi == "FILE_NOT_FOUND" and "is a folder" in message:
             code = "invalid_request"
-        if kubi in ("IDEMPOTENCY_KEY_REUSED", "IDEMPOTENCY_CONFLICT") or "Idempotency" in message:
+        if kubi in ("IDEMPOTENCY_KEY_REUSED", "IDEMPOTENCY_KEY_IN_USE"):
             code = "conflict"
         provider_fault = code in ("unavailable", "timeout", "provider_error")
         if outcome == "unknown":
@@ -202,7 +220,16 @@ class KubiProvider(Provider):
         return resp
 
     async def _json(self, method: str, path: str, **kwargs: Any) -> Any:
-        return (await self._req(method, path, **kwargs)).json()
+        resp = await self._req(method, path, **kwargs)
+        try:
+            body = resp.json()
+        except ValueError:
+            raise SpsError(
+                "provider_error", "Kubi's reply was not JSON", outcome="unknown"
+            ) from None
+        if not isinstance(body, dict):
+            raise SpsError("provider_error", "Kubi's reply was not an object", outcome="unknown")
+        return body
 
     # -- screens ----------------------------------------------------------------
 
@@ -214,6 +241,8 @@ class KubiProvider(Provider):
             or screen.get("kind") != "disposable"
         ):
             raise SpsError("not_found", f"No sandbox {sandbox_id}")
+        # A screen's name, kind and env label never change, so a command needs no read of its own.
+        self._ours[sandbox_id] = ENV_LABEL in dict(screen.get("labels") or {})
         return screen
 
     @staticmethod
@@ -223,6 +252,8 @@ class KubiProvider(Provider):
         mapped = "running" if state in _RUNNING else "paused" if state in _STOPPED else "destroyed"
         labels = {k: v for k, v in dict(screen.get("labels") or {}).items() if k != ENV_LABEL}
         ends = _stamp(screen.get("ends_at"))
+        if not isinstance(screen.get("id"), str):
+            raise SpsError("provider_error", "Kubi's screen has no id", outcome="unknown")
         return Sandbox(
             id=screen["id"],
             sandbox_class=CLASS,
@@ -231,7 +262,7 @@ class KubiProvider(Provider):
             region=REGION,
             image=IMAGE,
             labels=labels,
-            created_at=_stamp(screen["created_at"]) or datetime.now(UTC),
+            created_at=_stamp(screen.get("created_at")) or datetime.now(UTC),
             ends_at=ends,
             at_end="destroyed" if ends else None,
         )
@@ -246,7 +277,7 @@ class KubiProvider(Provider):
         if request.secrets:
             raise SpsError("invalid_request", "Kubi does not claim hidden_secrets")
         for gate in dict(request.requirements):
-            # Every sandbox can pause, open previews and cancel processes; a request may name them.
+            # Every sandbox can pause and cancel processes; a request may name those sections.
             if gate not in ("pause_resume", "processes"):
                 raise SpsError("unsupported", f"Kubi does not claim the section {gate!r}")
         if request.image not in (None, IMAGE):
@@ -280,9 +311,7 @@ class KubiProvider(Provider):
                 raise SpsError("unsupported", f"A Kubi sandbox lives at least {MIN_LIFETIME_S} s")
             body["ends_in_s"] = lifetime
         env = dict(request.env)
-        for key in env:
-            if not _ENV_KEY.fullmatch(key):
-                raise SpsError("invalid_request", f"env name {key!r} is not a shell variable name")
+        _check_env(env)
         if env:
             body["labels"][ENV_LABEL] = "1"
         return body, env
@@ -290,13 +319,26 @@ class KubiProvider(Provider):
     async def _wait_operation(self, op_id: str) -> None:
         deadline = time.monotonic() + CREATE_WAIT_S
         while True:
-            op = await self._json("GET", f"/operations/{op_id}", params={"wait_s": MAX_WAIT_S})
+            started = time.monotonic()
+            try:
+                op = await self._json("GET", f"/operations/{op_id}", params={"wait_s": MAX_WAIT_S})
+            except SpsError as error:
+                # A busy API or a dropped poll changes nothing: wait it out within the deadline.
+                if error.code not in ("rate_limited", "unavailable", "timeout"):
+                    raise
+                if time.monotonic() > deadline:
+                    raise SpsError(
+                        "timeout", "The screen did not start in time", outcome="unknown"
+                    ) from None
+                await asyncio.sleep(min(30, max(1, error.retry_after_seconds or 1)))
+                continue
             status = op.get("status")
-            if status in ("succeeded", "done", "completed"):
+            if status == "succeeded":
                 return
-            if status in ("failed", "canceled", "cancelled"):
+            if status not in _PENDING:
                 err = op.get("error") or {}
-                code = err.get("code", "")
+                code = str(err.get("code", "")) if isinstance(err, dict) else ""
+                message = str(err.get("message", "")) if isinstance(err, dict) else ""
                 raise SpsError(
                     _CODES.get(
                         code,
@@ -304,11 +346,13 @@ class KubiProvider(Provider):
                         if code in ("PAYMENT_REQUIRED", "CREDIT_EXHAUSTED", "QUOTA_EXCEEDED")
                         else "provider_error",
                     ),
-                    f"Kubi could not create the screen: {code} {err.get('message', '')}"[:1000],
+                    f"Kubi's operation {status}: {code} {message}"[:1000],
                     outcome="failed",
                 )
             if time.monotonic() > deadline:
                 raise SpsError("timeout", "The screen did not start in time", outcome="unknown")
+            # The long poll holds while the operation runs; a quick answer still waits a second.
+            await asyncio.sleep(max(0, 1 - (time.monotonic() - started)))
 
     # -- operations -------------------------------------------------------------
 
@@ -343,11 +387,23 @@ class KubiProvider(Provider):
         resp = await self._req(
             "POST", "/screens", json=body, headers={"Idempotency-Key": idempotency_key}
         )
-        op = resp.json()
-        screen_id = op.get("screen_id")
-        if not screen_id:
+        try:
+            op = resp.json()
+        except ValueError:
+            op = None
+        screen_id = op.get("screen_id") if isinstance(op, dict) else None
+        if not isinstance(screen_id, str) or not isinstance(op.get("id"), str):
             raise SpsError("provider_error", "Kubi's create named no screen", outcome="unknown")
-        screen = await self._json("GET", f"/screens/{screen_id}")
+        try:
+            screen = await self._json("GET", f"/screens/{screen_id}")
+        except SpsError as error:
+            # The screen exists: a resend with the same key finds it.
+            raise SpsError(
+                error.code if error.code in _PROVIDER_FAULT else "unavailable",
+                error.message,
+                outcome="unknown",
+                retry_after_seconds=error.retry_after_seconds,
+            ) from None
         if screen.get("name") != body["name"]:
             raise SpsError("conflict", "Idempotency-Key was used with a different body")
         try:
@@ -364,7 +420,10 @@ class KubiProvider(Provider):
                     headers={"Idempotency-Key": f"sps-destroy-{screen_id}"},
                 )
             except SpsError:
-                pass
+                if error.code not in _PROVIDER_FAULT:
+                    raise error from None  # a refusal is the caller's to see, even if the screen stays
+                # Not deleted, so the create may still have had an effect.
+                raise SpsError(error.code, error.message, outcome="unknown") from None
             raise
 
     async def _finish_create(
@@ -400,7 +459,8 @@ class KubiProvider(Provider):
         if not 1 <= limit <= LIST_LIMIT:
             raise SpsError("invalid_request", f"limit must be 1 to {LIST_LIMIT}")
         params: list[tuple[str, str]] = [("kind", "disposable"), ("limit", str(limit))]
-        params += [("label", f"{k}:{v}") for k, v in dict(labels or {}).items()]
+        # Kubi filters by one label; the rest are checked below.
+        params += [("label", f"{k}:{v}") for k, v in list(dict(labels or {}).items())[:1]]
         if cursor:
             params.append(("after", cursor))
         page = await self._json("GET", "/screens", params=params)
@@ -415,6 +475,7 @@ class KubiProvider(Provider):
         return SandboxPage(sandboxes=boxes, next_cursor=page.get("next"))
 
     async def destroy(self, sandbox_id: str) -> DestroyResult:
+        self._ours.pop(sandbox_id, None)
         try:
             await self._screen(sandbox_id)
         except SpsError as error:
@@ -444,6 +505,8 @@ class KubiProvider(Provider):
             f"/screens/{sandbox_id}/{action}",
             headers={"Idempotency-Key": f"sps-{action}-{sandbox_id}-{time.time_ns()}"},
         )
+        if not isinstance(op.get("id"), str):
+            raise SpsError("provider_error", "Kubi named no operation", outcome="unknown")
         await self._wait_operation(op["id"])
 
     async def pause(self, sandbox_id: str) -> Sandbox | None:
@@ -507,7 +570,11 @@ class KubiProvider(Provider):
             if isinstance(count, int) and isinstance(cap, int)
             else None
         )
-        credit_ok = (me.get("billing") or {}).get("credit_state") == "ok"
+        billing = me.get("billing") or {}
+        # Kubi refuses a start on a billing hold or a closing account, and a disposable one on empty credit.
+        credit_ok = billing.get("credit_state") != "empty" and billing.get("state") not in _BLOCKED
+        templates = me.get("templates") or {}
+        used, most = templates.get("count"), templates.get("cap")
         return AccountCapacity(
             as_of=datetime.now(UTC),
             starts=(),
@@ -517,6 +584,13 @@ class KubiProvider(Provider):
             paid_overage_enabled=None,
             concurrency=concurrency,
             prepaid=None,
+            # Templates are what a Kubi account stores; a screen's own snapshots belong to the screen.
+            stored_artifacts=StoredArtifacts(
+                used=used if isinstance(used, int) else None,
+                limit=most if isinstance(most, int) else None,
+            )
+            if isinstance(used, int) or isinstance(most, int)
+            else None,
         )
 
     # -- previews --------------------------------------------------------------------
@@ -572,7 +646,9 @@ class KubiProvider(Provider):
     # -- directories -------------------------------------------------------------------
 
     async def _sh(self, sandbox_id: str, argv: list[str]) -> RunResult:
-        return await self.run(sandbox_id, RunRequest(argv=argv, timeout_ms=60_000))
+        return await self.run(
+            sandbox_id, RunRequest(argv=argv, timeout_ms=60_000, env={"LC_ALL": "C"})
+        )
 
     async def _sh_err(self, sandbox_id: str, argv: list[str]) -> RunResult:
         """argv with its error messages on stdout too, which the error mapping reads."""
@@ -610,6 +686,8 @@ class KubiProvider(Provider):
         # Listed by the command itself, so a link is never followed and a FIFO is `other`, as commands see them.
         script = 'test -d "$1" || { test -e "$1" && echo "Not a directory" >&2 || echo "No such file" >&2; exit 2; }; find "$1" -mindepth 1 -maxdepth 1 -printf "%y %s %f\\0"'
         result = await self._sh(sandbox_id, ["sh", "-c", script, "sps", path])
+        if result.stdout_truncated:
+            raise SpsError("too_large", f"{path} holds more entries than one listing returns")
         if result.exit_code != 0:
             result = await self._sh_err(sandbox_id, ["sh", "-c", script, "sps", path])
             if "Not a directory" in (result.stderr or ""):
@@ -688,15 +766,22 @@ class KubiProvider(Provider):
         self, sandbox_id: str, argv: list[str], env: Mapping[str, str]
     ) -> tuple[list[str], dict[str, str]]:
         """argv as Kubi runs it: unchanged, or after sourcing the create-time env file, with the
-        call's own env applied after it so the call wins."""
-        screen = await self._screen(sandbox_id)
-        if screen.get("state") not in _RUNNING:
-            raise SpsError("conflict", f"Sandbox {sandbox_id} is {screen.get('state')}")
-        if ENV_LABEL not in dict(screen.get("labels") or {}):
+        call's own env exported after it so the call wins."""
+        _check_env(env)
+        has_env = self._ours.get(sandbox_id)
+        if has_env is None:
+            screen = await self._screen(sandbox_id)
+            if screen.get("state") not in _RUNNING:
+                raise SpsError("conflict", f"Sandbox {sandbox_id} is {screen.get('state')}")
+            has_env = self._ours[sandbox_id]
+        if not has_env:
             return argv, dict(env)
         pairs = [f"{k}={v}" for k, v in env.items()]
-        wrapped = ["/bin/sh", "-c", f'. {ENV_PATH}; exec env "$@"', "sps", *pairs, "--", *argv]
-        return wrapped, {}
+        script = (
+            f'. {ENV_PATH}; n=$1; shift; while [ "$n" -gt 0 ]; do export "$1"; shift; '
+            'n=$((n - 1)); done; exec "$@"'
+        )
+        return ["/bin/sh", "-c", script, "sps", str(len(pairs)), *pairs, *argv], {}
 
     async def _start(
         self,
@@ -804,8 +889,8 @@ class KubiProvider(Provider):
                 e["id"],
                 wait_s=MAX_WAIT_S,
                 until="exit",
-                stdout_from=e.get("stdout_next", 0),
-                stderr_from=e.get("stderr_next", 0),
+                stdout_from=1 << 40,
+                stderr_from=1 << 40,
             )
             e["stdout"], e["stderr"] = "", ""
             e["stdout_next"], e["stderr_next"] = 0, 0
@@ -909,6 +994,8 @@ class KubiProvider(Provider):
         )
         try:
             resp = await ctx.__aenter__()
+        except httpx.TimeoutException:
+            raise SpsError("timeout", "Kubi did not answer in time", outcome="unknown") from None
         except httpx.HTTPError:
             raise SpsError("unavailable", "Kubi is unreachable", outcome="unknown") from None
         if resp.status_code >= 400:
@@ -975,9 +1062,12 @@ class KubiProvider(Provider):
         if spend is None or not str(spend.get("name", "")).startswith(NAME_PREFIX):
             raise SpsError("not_found", f"No sandbox {sandbox_id}")
         lines = []
-        for h in spend.get("hours", []):
-            start = _stamp(h["hour"])
-            assert start is not None
+        for h in spend.get("hours") or []:
+            start = _stamp(h.get("hour")) if isinstance(h, dict) else None
+            if start is None or h.get("charged_usd") is None or h.get("running_s") is None:
+                raise SpsError(
+                    "provider_error", "Kubi's spend record is malformed", outcome="unknown"
+                )
             lines.append(
                 CostLine(
                     "machine",
