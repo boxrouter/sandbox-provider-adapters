@@ -112,6 +112,14 @@ def endpoint_folder(root: Path) -> None:
     (folder / "brand" / "mark.svg").write_text("<svg/>\n")
 
 
+def template_adapter(root: Path) -> Path:
+    """The template adapter and the policy that the release checks it against."""
+    shutil.copytree(ROOT / "policy", root / "policy", dirs_exist_ok=True)
+    folder = root / "providers" / "example"
+    shutil.copytree(ROOT / "providers" / "example", folder, ignore=IGNORE)
+    return folder
+
+
 def test_an_endpoint_folder_is_declared_and_builds_no_package(tmp_path: Path) -> None:
     root = git_repo(tmp_path / "repo", [])
     endpoint_folder(root)
@@ -129,7 +137,7 @@ def test_an_endpoint_folder_beside_an_adapter_adds_only_its_declaration(
     built: Path, tmp_path: Path
 ) -> None:
     root = git_repo(tmp_path / "repo", [])
-    shutil.copytree(ROOT / "providers" / "example", root / "providers" / "example", ignore=IGNORE)
+    template_adapter(root)
     endpoint_folder(root)
     out = tmp_path / "out"
     release("build", "--out", str(out), root=root)
@@ -159,17 +167,82 @@ def test_an_endpoint_folder_with_another_provider_id_fails_the_build(tmp_path: P
     assert "pingo: endpoint.yaml provider_id is 'other'" in done.stderr
 
 
+def failed_build(root: Path, out: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "--root", str(root), "build", "--out", str(out)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "line"),
+    [
+        (
+            "build-hook",
+            "providers/fx/pyproject.toml:1: build: tool.hatch.build.hooks is not allowed",
+        ),
+        (
+            "unlisted-host",
+            "providers/fx/src/sps_provider_fx/__init__.py:3: "
+            "host: 'evil.test' is not in api_domains",
+        ),
+    ],
+)
+def test_a_provider_that_fails_the_code_checks_stops_the_release(
+    tmp_path: Path, case: str, line: str
+) -> None:
+    root = git_repo(tmp_path / "repo", [])
+    template_adapter(root)  # sorts before `fx`, and must not be built either
+    shutil.copytree(ROOT / "tests" / "fixtures" / "code-checks" / case, root / "providers" / "fx")
+    out = tmp_path / "out"
+    done = failed_build(root, out)
+    assert (done.returncode, done.stderr) == (1, f"fx: {line}\n")
+    assert not out.exists()
+
+
+def test_every_failing_provider_is_reported(tmp_path: Path) -> None:
+    root = git_repo(tmp_path / "repo", [])
+    source = template_adapter(root) / "src" / "sps_provider_example" / "facts.py"
+    source.write_text(source.read_text() + "import os\n")
+    shutil.copytree(
+        ROOT / "tests" / "fixtures" / "code-checks" / "pth-file", root / "providers" / "fx"
+    )
+    done = failed_build(root, tmp_path / "out")
+    assert done.returncode == 1
+    assert [line.split(": ")[0] for line in done.stderr.splitlines()] == ["example", "fx"]
+
+
+def test_a_folder_published_from_boxrouter_is_built_without_the_code_checks(
+    tmp_path: Path,
+) -> None:
+    root = git_repo(tmp_path / "repo", [])
+    source = template_adapter(root) / "src" / "sps_provider_example" / "facts.py"
+    source.write_text(source.read_text() + "import os\n")
+    (root / "policy" / "cloud-owned-providers.txt").write_text("example\n")
+    out = tmp_path / "out"
+    release("build", "--out", str(out), root=root)
+    assert len(list(out.glob("sps_provider_example-*.whl"))) == 1
+
+
 HYPHENATED = "zzsynthetic-adapter"
 
 
 def hyphenated_adapter(root: Path) -> Path:
     """The template adapter copied as CONTRIBUTING.md says, under a hyphenated id."""
     folder = root / "providers" / HYPHENATED
-    shutil.copytree(ROOT / "providers" / "example", folder, ignore=IGNORE)
+    template_adapter(root).rename(folder)
+    (root / "policy" / "allowed-dependencies.yaml").write_text(
+        f"global: [sandbox-provider-spec, httpx]\nproviders:\n  {HYPHENATED}: [websockets]\n"
+    )
     module = "sps_provider_zzsynthetic_adapter"
-    (folder / "src" / "sps_provider_example").rename(folder / "src" / module)
-    for path in (folder / "pyproject.toml", folder / "uv.lock", folder / "src" / module / "sps-provider.yaml"):
+    package = folder / "src" / module
+    (folder / "src" / "sps_provider_example").rename(package)
+    renamed = [folder / "pyproject.toml", folder / "uv.lock", package / "sps-provider.yaml"]
+    for path in [*renamed, *package.glob("*.py")]:
         text = path.read_text()
+        text = text.replace("from sps_provider_example.", f"from {module}.")
         text = text.replace("provider_id: example", f"provider_id: {HYPHENATED}")
         text = text.replace("sps-provider-example", f"sps-provider-{HYPHENATED}")
         text = text.replace('example = "sps_provider_example:', f'{HYPHENATED} = "{module}:')

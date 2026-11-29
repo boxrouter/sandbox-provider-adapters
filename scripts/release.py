@@ -5,6 +5,10 @@ are templates and are skipped): `<wheel>`, `requirements-<p>.txt`, `declarations
 `providers.lock`. `release.py next-tag` prints the next `vX.Y.Z`. Neither runs provider code:
 declarations are read from `pyproject.toml` and `sps-provider.yaml`.
 
+Before it builds anything, `build` runs the code checks of `check_code.py` on every provider it
+packages, changed or not, except those published from BoxRouter's own source. Any failure stops
+the release with the check's lines. `checks.yml` on a pull request is advisory; this is not.
+
 A folder holding `endpoint.yaml` is a native endpoint: the provider runs its own server, so the
 folder has no package. It is listed in `declarations.json` (with `endpoint: {base_url}`) and gets
 no wheel, no requirements file and no `providers.lock` line.
@@ -32,7 +36,15 @@ from pathlib import Path
 
 import tomllib
 import yaml
-from check_provider import ENDPOINT, PROVIDER_ID, check_license, normalize, provider_dirs
+from check_code import allowed_dependencies, check_folder
+from check_provider import (
+    ENDPOINT,
+    PROVIDER_ID,
+    check_license,
+    cloud_owned,
+    normalize,
+    provider_dirs,
+)
 
 SPS_PACKAGE = "sandbox-provider-spec"
 DECLARATIONS = "declarations.json"
@@ -118,6 +130,24 @@ def check_requirements(provider: str, text: str) -> None:
             sys.exit(f"{provider}: requirement is not a pinned index release: {stripped}")
 
 
+def check_sources(root: Path, providers: list[str]) -> None:
+    """Exit with the code checks' lines unless every package to be released passes them."""
+    owned = cloud_owned(root)
+    failures: list[str] = []
+    for provider in providers:
+        if provider in owned or (root / "providers" / provider / ENDPOINT).is_file():
+            continue
+        lines, _ = check_folder(
+            root / "providers" / provider,
+            provider,
+            allowed_dependencies(root, provider),
+            Path("providers") / provider,
+        )
+        failures += lines
+    if failures:
+        sys.exit("\n".join(failures))
+
+
 def commit_time(root: Path) -> str:
     return run(["git", "-C", str(root), "log", "-1", "--format=%ct"]).strip()
 
@@ -138,13 +168,15 @@ def build_wheel(root: Path, provider: str, out: Path, epoch: str) -> Path:
 
 def build(root: Path, out: Path) -> None:
     providers = provider_dirs(root)
+    for provider in providers:
+        if not PROVIDER_ID.fullmatch(provider):
+            sys.exit(f"{provider}: the folder name does not match ^[a-z0-9-]{{2,32}}$")
+    check_sources(root, providers)  # before any `uv build`, which reads the folder's configuration
     out.mkdir(parents=True, exist_ok=True)
     epoch = commit_time(root)
     declarations: dict[str, dict] = {}
     lock_lines: list[str] = []
     for provider in providers:
-        if not PROVIDER_ID.fullmatch(provider):
-            sys.exit(f"{provider}: the folder name does not match ^[a-z0-9-]{{2,32}}$")
         if (root / "providers" / provider / ENDPOINT).is_file():
             declarations[provider] = read_endpoint(root, provider)
             continue

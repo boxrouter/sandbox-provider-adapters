@@ -9,8 +9,10 @@
    isolation. `checks.yml` runs `scripts/check_code.py` on each changed provider (rules `import`,
    `builtin`, `introspection`, `network`, `process`, `import_time` and `host` on the source under
    `src/`, and `build` on the folder). Do not merge a pull request that fails it, and review a
-   change that loosens it as a change of its own. It reads the source without running it, so each
-   item says what it enforces and what review still reads for.
+   change that loosens it as a change of its own. `release.py` runs it again on every provider it
+   packages and refuses the release if one fails; folders published from BoxRouter's own source are
+   skipped. It reads the source without running it, so each item says what it enforces and what
+   review still reads for.
 
    - Enforced: a string that starts with `http://`, `https://`, `ws://` or `wss://` names a listed
      host (a host written with a `{` placeholder, a bare scheme and `ProviderInfo`'s documentation
