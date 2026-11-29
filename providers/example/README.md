@@ -1,5 +1,5 @@
 <!-- SPDX-FileCopyrightText: BoxRouter, Inc. -->
-<!-- SPDX-License-Identifier: PolyForm-Shield-1.0.0 -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # Template: an SPS 1.0 provider adapter
 
@@ -18,9 +18,14 @@ To ship a real provider, copy this directory and rename its Python package and d
 in `pyproject.toml`. Set the provider entry-point key there and `provider_id` in
 `src/<package>/sps-provider.yaml` to the same id, and set the display name in that manifest.
 Discovery reads its provider id and name from the manifest. Replace each Example Cloud call
-with your own API's. An adapter in this repository carries its licence, the PolyForm Shield
-License 1.0.0 (`license = "LicenseRef-PolyForm-Shield-1.0.0"` in `pyproject.toml`, which this
-folder has already). A provider keeps ownership of its adapter and may use it anywhere.
+with your own API's.
+
+## Licence
+
+This template is under the Apache License 2.0 ([LICENSE](LICENSE)), so you may copy it into any
+project on that licence's terms. An adapter that you contribute to this repository carries the
+repository's licence instead: [the first step of Add a provider](../../CONTRIBUTING.md#add-a-provider)
+says what to change in your copy. A provider keeps ownership of its adapter and may use it anywhere.
 
 ## Run it
 

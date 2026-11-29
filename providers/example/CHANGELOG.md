@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.6
+
+- Licence is Apache-2.0, for the whole folder (`LICENSE`; `Apache-2.0` in the wheel metadata and source headers). A copy contributed as another provider folder still carries the repository's licence (see CONTRIBUTING.md). No code change.
+
 ## 0.3.5
 
 - Vendor the SPS 0.5.205 wheel (the newest release, replacing 0.5.195; its SHA-256 matches the release's `SHA256SUMS`); `uv.lock` follows. Written by `scripts/refresh_example_spec.py`.
@@ -32,7 +36,7 @@
 
 ## 0.1.3
 
-- Licence is PolyForm Shield 1.0.0 (`LicenseRef-PolyForm-Shield-1.0.0` in the wheel metadata); source headers say `PolyForm-Shield-1.0.0`. Two files copied unchanged from the SPS template keep their template licence (see NOTICE).
+- Licence changed from Apache-2.0 to the licence that the repository adopted then. Two files copied unchanged from the SPS template keep their template licence (see NOTICE).
 
 ## 0.1.2
 
