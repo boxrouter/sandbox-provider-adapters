@@ -25,6 +25,10 @@ used (`source: usage`, no prices); see [Cost](https://github.com/boxrouter/sandb
 1. Copy `providers/example/` to `providers/<provider>/`. It is the working template, with its own
    README that shows how to run it. Rename the package and the provider id in `pyproject.toml`
    and `src/<package>/sps-provider.yaml`, and replace each Example Cloud call with your API's.
+   The template is Apache-2.0; a provider folder here carries the repository's licence
+   ([Licence Of Your Contribution](#licence-of-your-contribution)). In your copy, set
+   `license = "LicenseRef-PolyForm-Shield-1.0.0"` in `pyproject.toml`, delete `LICENSE`, change
+   each `SPDX-License-Identifier` line to `PolyForm-Shield-1.0.0`, and keep the copyright lines.
 2. Complete the provider project: the `sps-provider.yaml` manifest, offline tests, `OWNERS`, brand
    files and `CHANGELOG.md`.
 3. Run the SPS tester from `providers/<provider>/`, naming each credential field and the environment

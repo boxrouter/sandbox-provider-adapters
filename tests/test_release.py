@@ -138,9 +138,9 @@ def test_an_endpoint_folder_beside_an_adapter_adds_only_its_declaration(
     assert declarations["providers"]["pingo"] == PINGO_DECLARATION
     lines = (out / "providers.lock").read_text().splitlines()
     assert [line.split(" ")[0] for line in lines] == ["example", "declarations.json"]
-    assert sorted(p.name for p in out.iterdir() if p.suffix == ".whl") == sorted(
-        p.name for p in built.iterdir() if p.suffix == ".whl"
-    )
+    assert [p.name for p in out.glob("*.whl")] == [
+        p.name for p in built.glob("sps_provider_example-*.whl")
+    ]
 
 
 def test_an_endpoint_folder_with_another_provider_id_fails_the_build(tmp_path: Path) -> None:
@@ -163,7 +163,7 @@ HYPHENATED = "zzsynthetic-adapter"
 
 
 def hyphenated_adapter(root: Path) -> Path:
-    """The template adapter under a hyphenated id: folder, manifest, entry point and package."""
+    """The template adapter copied as CONTRIBUTING.md says, under a hyphenated id."""
     folder = root / "providers" / HYPHENATED
     shutil.copytree(ROOT / "providers" / "example", folder, ignore=IGNORE)
     module = "sps_provider_zzsynthetic_adapter"
@@ -174,7 +174,9 @@ def hyphenated_adapter(root: Path) -> Path:
         text = text.replace("sps-provider-example", f"sps-provider-{HYPHENATED}")
         text = text.replace('example = "sps_provider_example:', f'{HYPHENATED} = "{module}:')
         text = text.replace("src/sps_provider_example", f"src/{module}")
+        text = text.replace('license = "Apache-2.0"', 'license = "LicenseRef-PolyForm-Shield-1.0.0"')
         path.write_text(text)
+    (folder / "LICENSE").unlink()
     return folder
 
 

@@ -12,7 +12,7 @@ Each provider has one folder under `providers/` in one of two forms:
 
 Every merge that changes a provider folder cuts a release containing the built Python wheels, the locked dependency requirements, and a combined `declarations.json` file for all providers.
 
-To add or update a provider, read [CONTRIBUTING.md](CONTRIBUTING.md). Maintainers review pull requests against [REVIEW.md](REVIEW.md). Report a security vulnerability as [SECURITY.md](SECURITY.md) describes. The code is source-available under the PolyForm Shield License 1.0.0 ([LICENSE](LICENSE)), which is not an OSI-approved license: you may use, modify, and share the code for any purpose except building a product that competes with BoxRouter. Releases published before this license keep the license that they carry, and provider brand files are the trademarks of their respective owners ([NOTICE](NOTICE)).
+To add or update a provider, read [CONTRIBUTING.md](CONTRIBUTING.md). Maintainers review pull requests against [REVIEW.md](REVIEW.md). Report a security vulnerability as [SECURITY.md](SECURITY.md) describes. The template adapter, [providers/example/](providers/example/), is under the Apache License 2.0 ([providers/example/LICENSE](providers/example/LICENSE)). The rest of the code is source-available under the PolyForm Shield License 1.0.0 ([LICENSE](LICENSE)), which is not an OSI-approved license: you may use, modify, and share it for any purpose except building a product that competes with BoxRouter. Releases published before this license keep the license that they carry, and provider brand files are the trademarks of their respective owners ([NOTICE](NOTICE)).
 
 ## Repository layout
 
@@ -23,7 +23,6 @@ sandbox-provider-adapters/
 ├── REVIEW.md
 ├── SECURITY.md
 ├── LICENSE
-├── LICENSES/
 ├── NOTICE
 ├── policy/
 │   ├── allowed-dependencies.yaml
@@ -34,7 +33,7 @@ sandbox-provider-adapters/
 │   ├── refresh_example_spec.py
 │   └── release.py
 ├── providers/
-│   ├── example/               # the template adapter, over a fake provider API
+│   ├── example/               # the template adapter (Apache-2.0), over a fake provider API
 │   └── <provider>/
 │       ├── pyproject.toml
 │       ├── uv.lock

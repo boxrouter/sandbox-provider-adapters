@@ -4,3 +4,6 @@ version = "0.1.0"
 requires-python = ">=3.10"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
 dependencies = ["httpx>=0.27", "sandbox-provider-spec"]
+
+[tool.uv.sources]
+sandbox-provider-spec = { path = "vendor/sandbox_provider_spec-1.0.0-py3-none-any.whl" }

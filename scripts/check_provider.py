@@ -25,6 +25,11 @@ OWNED_LIST = "policy/cloud-owned-providers.txt"
 # Wheel metadata (PEP 639) says "LicenseRef-" because hatchling does not know the SPDX id
 # PolyForm-Shield-1.0.0; source headers use the plain id. Same form as the boxrouter client wheel.
 LICENSE_EXPRESSION = "LicenseRef-PolyForm-Shield-1.0.0"
+# The template adapter is openly licensed, so that a copy of it outside this repository carries no
+# restriction beyond Apache-2.0. A copy contributed as a provider folder carries the repository
+# licence (CONTRIBUTING.md).
+TEMPLATE = "example"
+TEMPLATE_LICENSE_EXPRESSION = "Apache-2.0"
 CODEOWNERS = ".github/CODEOWNERS"
 VERSION = re.compile(r"\d+(\.\d+)*")
 REQUIREMENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -106,11 +111,12 @@ def check_dependencies(provider: str, pyproject: dict, policy: dict) -> list[str
 
 
 def check_license(provider: str, pyproject: dict) -> list[str]:
-    """An adapter carries the repository licence in its wheel metadata."""
+    """The wheel metadata states the folder's licence: the template's own, else the repository's."""
+    expected = TEMPLATE_LICENSE_EXPRESSION if provider == TEMPLATE else LICENSE_EXPRESSION
     found = pyproject.get("project", {}).get("license")
-    if found == LICENSE_EXPRESSION:
+    if found == expected:
         return []
-    return [f"{provider}: pyproject.toml license must be {LICENSE_EXPRESSION!r}, found {found!r}"]
+    return [f"{provider}: pyproject.toml license must be {expected!r}, found {found!r}"]
 
 
 def check_wheels(provider: str, lock: dict) -> list[str]:
