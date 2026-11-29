@@ -19,14 +19,14 @@ This section is for an adapter that BoxRouter hosts. If you can run your own ser
 prefer, [add a native endpoint](#add-a-native-endpoint) instead.
 
 An adapter implements the [Sandbox Provider Spec](https://github.com/boxrouter/sandbox-provider-spec)
-(SPS) operations over the provider's own API, and states the newest Provider API version, 1.1, as
-`spec_version`.
+(SPS) operations over the provider's own API. Its manifest states the newest Provider API minor
+version as `spec_version` (`"1.1"` today), and `checks.yml` refuses any other value.
 
-1.1 requires `cost`: what each sandbox cost, from your own records. BoxRouter bills from it, so it
+That minor version requires `cost`: what each sandbox cost, from your own records. BoxRouter bills from it, so it
 is what lets BoxRouter offer your provider to customers who pay with BoxRouter credits, as well as
 to those who connect their own account with you. The least it takes is the quantities each sandbox
 used (`source: usage`, no prices); see [Cost](https://github.com/boxrouter/sandbox-provider-spec/blob/main/docs/implement.md#cost).
-`checks.yml` refuses another `spec_version`, and checks that a stated static discovery offers cost.
+`checks.yml` also checks that a stated static discovery offers cost.
 
 1. Copy `providers/example/` to `providers/<provider>/`. It is the working template, with its own
    README that shows how to run it. Rename the package and the provider id in `pyproject.toml`
@@ -58,7 +58,7 @@ Never put test-account credentials in a pull request, commit, source file, log o
 
 ## Provider ids
 
-A folder name, `provider_id` and entry-point name match `^[a-z0-9-]{2,32}$`, the SPS 1.0 rule
+A folder name, `provider_id` and entry-point name match `^[a-z0-9-]{2,32}$`, the SPS rule
 (`docker-engine` is valid). Where Python needs an identifier, replace `-` with `_`: the package is
 `sps_provider_docker_engine`, and the test-account secret name is `BOXROUTER_CONTRIBUTED_DOCKER_ENGINE_<FIELD>`.
 
@@ -101,7 +101,7 @@ royalty-free, irrevocable licence to use, modify, distribute and sublicense it. 
 to everyone under the PolyForm Shield License 1.0.0 as part of this repository (see
 [LICENSE](LICENSE)). If your employer owns the work, the employer must be the contributor.
 
-A provider that serves SPS 1.1 from its own API registers only its base URL, as
+A provider that serves SPS from its own API registers only its base URL, as
 [Add a native endpoint](#add-a-native-endpoint) describes, and contributes no code.
 
 ## Developer Certificate of Origin

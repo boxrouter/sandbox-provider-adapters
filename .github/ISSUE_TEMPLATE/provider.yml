@@ -14,7 +14,7 @@ body:
       label: How the provider would be registered
       options:
         - An adapter in this repository (providers/<id>/ with a package)
-        - The provider's own SPS 1.0 server (providers/<id>/ with endpoint.yaml)
+        - The provider's own SPS server (providers/<id>/ with endpoint.yaml)
         - Not sure
     validations:
       required: true
