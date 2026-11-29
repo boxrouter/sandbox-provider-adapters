@@ -63,22 +63,12 @@
 12. Refuse shared-hosting suffixes such as `amazonaws.com`, `cloudfront.net` and `googleapis.com`.
     A provider using shared hosting declares exact hostnames. Call out changes to domains or
     account fields in the review comment.
-13. Check custom images. BoxRouter runs its own standard image on every provider
-    ([Custom Images Are Required](https://boxrouter.ai/docs/providers/standard-image)), so every Linux class lists `image.prepare`, `image.get`,
-    `image.list` and `image.delete`, claims `custom_images` `{source: oci, prepared: true}` and
-    states `limits.image_context_bytes`.
-    - Enforced: `scripts/check_discovery.py` refuses a stated static discovery without them, and the
-      tester fails a provider of the current minor without them (`operation images differs`).
-    - Review: that `image_prepare` takes an OCI source at a digest and applies its `config` (env,
-      working directory, user, entrypoint, command) as the defaults of each sandbox made from it,
-      reads no registry for them, and treats no image differently by name; that `create` starts from
-      the prepared image; and that a provider that charges for images lists `image.cost`.
 
 ## Endpoint folders
 
 An endpoint folder (`endpoint.yaml`, no package) has no code to read, so review the file itself:
 
-1. `provider_id` equals the folder name, which matches `^[a-z0-9-]{2,32}$`; `spec_version` is the newest minor version that `checks.yml` accepts (`"1.2"` today); `name` is the provider's own.
+1. `provider_id` equals the folder name, which matches `^[a-z0-9-]{2,32}$`; `spec_version` is the newest minor version that `checks.yml` accepts (`"1.1"` today); `name` is the provider's own.
 2. `base_url` is the provider's own HTTPS server, a public DNS name off the shared-hosting
    suffixes. `checks.yml` refuses an IP address, `localhost`, user info, a query, a fragment, a
    trailing slash and a shared-hosting host; confirm the host belongs to the provider.

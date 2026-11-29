@@ -98,7 +98,7 @@ def build_discovery(provider_id: str, provider_name: str) -> Discovery:
         },
     )
     return Discovery(
-        spec_version="1.2",
+        spec_version="1.1",
         provider=ProviderInfo(provider_id, provider_name, "https://docs.example.test"),
         limits=LIMITS,
         classes=(klass,),

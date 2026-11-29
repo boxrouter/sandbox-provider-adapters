@@ -463,7 +463,7 @@ def call(provider: ExampleProvider, method: str, *args: Any, **kwargs: Any) -> A
 def test_manifest_loaded() -> None:
     provider = make_provider(FakeCloud())
     assert provider.provider_id == "example"
-    assert provider.spec_version == "1.2"
+    assert provider.spec_version == "1.1"
     assert provider.api_domains == ("api.example.test",)
     assert [f.name for f in provider.credential_fields] == ["api_key", "endpoint"]
 
@@ -1152,7 +1152,7 @@ def test_terminal_open_of_an_unknown_machine_is_not_found() -> None:
     assert error.value.code == "not_found"
 
 
-# -- prepared images (section 19, required on every Linux class from SPS 1.2) ----------------------
+# -- prepared images (section 19) ------------------------------------------------------------------
 
 DIGEST = "sha256:" + "a" * 64
 OCI = OciSource(
@@ -1168,7 +1168,7 @@ def prepare(provider: ExampleProvider, key: str = "image-0001", **labels: str) -
 
 def test_discovery_offers_prepared_images_on_its_linux_class() -> None:
     data = to_json(call(make_provider(FakeCloud()), "discovery"))
-    assert data["spec_version"] == "1.2"
+    assert data["spec_version"] == "1.1"
     klass = data["classes"][0]
     assert {"image.prepare", "image.get", "image.list", "image.delete"} <= set(klass["operations"])
     assert klass["gates"]["custom_images"] == [{"source": "oci", "prepared": True}]

@@ -12,7 +12,7 @@ Snapshots map to Example Cloud's images: `docker commit` of a machine, listed, d
 deleted through `/images`, with usage records of each image's size. A restore is a machine created
 from an image. An image's labels are kept as a JSON tag, because image tags cannot hold every key.
 
-Prepared images (section 19, which SPS 1.2 requires on every Linux class) map to Example Cloud's
+Prepared images (section 19, an optional section) map to Example Cloud's
 built images: `POST /images` pulls a public OCI image at its digest and applies the settings the
 caller resolved (environment, directory, user). They carry the tag `sps.kind=prepared`, which keeps
 them apart from snapshots. A create that names `{"provider_artifact": "<id>"}` starts a machine
@@ -177,7 +177,7 @@ class ExampleTerminal(Terminal):
 
 
 class ExampleProvider(Provider):
-    """A provider of SPS 1.2 over Example Cloud's machine API."""
+    """A provider of SPS 1.1 over Example Cloud's machine API."""
 
     def __init__(
         self,
