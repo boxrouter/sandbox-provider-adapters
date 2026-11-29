@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: BoxRouter, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""The template adapter: a 1.0 `Provider` over Example Cloud (`template/fake_cloud/`).
+"""The template adapter: a `Provider` over Example Cloud (`template/fake_cloud/`).
 
 Example Cloud's API is deliberately not shaped like the standard, so each method shows a real
 translation; a comment above it names the Example Cloud call it maps. Example Cloud returns no
@@ -143,7 +143,7 @@ class ExampleTerminal(Terminal):
 
 
 class ExampleProvider(Provider):
-    """A 1.0 provider over Example Cloud's machine API."""
+    """An SPS provider over Example Cloud's machine API."""
 
     def __init__(
         self,

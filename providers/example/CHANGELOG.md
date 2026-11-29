@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.7
+
+- Wording only: the README, docstrings and package description say "SPS" without a version number. No code change.
+
 ## 0.3.6
 
 - Licence is Apache-2.0, for the whole folder (`LICENSE`; `Apache-2.0` in the wheel metadata and source headers). A copy contributed as another provider folder still carries the repository's licence (see CONTRIBUTING.md). No code change.

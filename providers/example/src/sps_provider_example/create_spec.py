@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: BoxRouter, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Translate a 1.0 `CreateRequest` into an Example Cloud machine spec."""
+"""Translate a `CreateRequest` into an Example Cloud machine spec."""
 
 from __future__ import annotations
 
