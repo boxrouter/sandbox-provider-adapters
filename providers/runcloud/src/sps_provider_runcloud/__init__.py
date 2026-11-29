@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: BoxRouter, Inc.
 # SPDX-License-Identifier: PolyForm-Shield-1.0.0
-"""A 1.0 `Provider` over run.cloud microVM sandboxes (https://docs.run.cloud/sandboxes).
+"""A `Provider` over run.cloud microVM sandboxes (https://docs.run.cloud/sandboxes).
 
 Each operation maps to the run.cloud REST API under `/run-cloud/sandboxes`:
 
@@ -11,11 +11,20 @@ Each operation maps to the run.cloud REST API under `/run-cloud/sandboxes`:
   `onTimeout: "destroy"`, and idle pausing is off (`idlePauseSeconds: 0`).
 - `run` and the process operations exec a supervisor script in the sandbox (`guest.py`), because
   run.cloud's exec call holds the HTTP request for the whole command and returns output as text.
+  The supervisor needs `python3` in the image. On an image without it, `run` execs the argv
+  directly (text output, at most `DIRECT_RUN_S` seconds), and the process operations are refused.
 - `files.read` and `files.write` move the file through `POST .../fs` in 512 KiB chunks.
 - `cost` reads `GET .../cost`, which states the billed amount per meter (source `reported`), final
   once the destroyed sandbox is fully metered and readable for 30 days. Where that endpoint is not
   deployed it falls back to `GET .../usage` (billed seconds) and the sandbox's CPU counter, and
   reports usage quantities; discovery holds the list prices.
+- Prepared images are run.cloud image registrations (`/run-cloud/images`): run.cloud pulls the
+  public OCI image at the caller's digest and converts it into a microVM root filesystem, once per
+  digest for the whole platform. Each prepare is a registration of its own, named from the
+  idempotency key, and its metadata holds the labels, the caller's environment and working
+  directory, and a digest of the request. A create that names `{"provider_artifact": "<id>"}`
+  boots the image with that environment, and keeps the working directory in a sandbox tag so that
+  commands which name no directory run there. The image's entrypoint never runs.
 """
 
 from __future__ import annotations
@@ -25,6 +34,7 @@ import base64
 import codecs
 import hashlib
 import json
+import math
 import re
 import secrets
 from collections.abc import AsyncIterable, AsyncIterator, Mapping
@@ -41,10 +51,16 @@ from sandbox_provider_spec.v1 import (
     CreateRequest,
     DestroyResult,
     Discovery,
+    DockerfileSource,
     FileInfo,
     FileStream,
+    ImageDeleteResult,
+    ImagePage,
+    ImageRequest,
+    OciSource,
     OutputChunk,
     OutputPage,
+    PreparedImage,
     Process,
     ProcessStartRequest,
     Provider,
@@ -55,11 +71,13 @@ from sandbox_provider_spec.v1 import (
     SandboxPage,
     Size,
     SpsError,
+    to_json,
 )
 
 from sps_provider_runcloud.facts import (
     CLASS,
     COST_SETTLE_S,
+    CUSTOM_IMAGES,
     DEFAULT_ENDPOINT,
     DEFAULT_SIZE,
     FS_CHUNK,
@@ -71,23 +89,34 @@ from sps_provider_runcloud.facts import (
     MAX_LIFETIME_S,
     MAX_RUN_S,
     MAX_WAIT_S,
+    OUTBOUND,
     POLL_S,
+    ROOT_WAYS,
     SIZES,
     build_discovery,
 )
 from sps_provider_runcloud.guest import ROOT, SUPERVISOR
 
 BASE = "/run-cloud/sandboxes"
+IMAGES = "/run-cloud/images"
 NANODOLLARS_PER_USD = Decimal(1_000_000_000)
 NAME_PREFIX = "sps-"
 START_TIMEOUT_S = 11 * 60
-NOT_ENDED = {"running", "paused", "stopped", "interrupted", "archived", "pending", "starting"}
 ENDED = {"destroying", "destroyed", "failed", "deleted"}
+STARTING = {"pending", "starting", "building_image"}
+DIRECT_RUN_S = 90  # a direct exec holds one request open; the edge closes requests near 100 s
+TAG_PREFIX = "_sps."  # tags the adapter keeps for itself; they are not labels
+TAG_WORKDIR = TAG_PREFIX + "workdir"
+TAG_IMAGE = TAG_PREFIX + "image"
+MAX_TAG_VALUE = 256
+_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+_ROOT_USERS = (None, "", "root", "0", "0:0", "root:root")
 _PROCESS_ID = re.compile(r"^p[0-9a-f]{24}$")
 _STATES = {
     "running": "running",
     "pending": "running",
     "starting": "running",
+    "building_image": "running",
     "paused": "paused",
     "pausing": "paused",
     "resuming": "paused",
@@ -95,6 +124,10 @@ _STATES = {
     "interrupted": "stopped",
     "archived": "stopped",
 }
+
+
+class _NoPython(Exception):
+    """The image has no `python3`, so the supervisor cannot run."""
 
 
 def _time(text: str) -> datetime:
@@ -117,19 +150,36 @@ def _fingerprint(request: CreateRequest, plan: Mapping[str, Any]) -> str:
     return NAME_PREFIX + hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _wanted(value: object) -> list[object]:
+    """A resource ask that is one value or a list of them, as a list."""
+    return value if isinstance(value, list) else [value]
+
+
 def _pick_size(resources: Mapping[str, object]) -> Size:
+    """The size for a create, after checking every ask against what discovery states."""
     floors = {"cpu_min": 0.0, "memory_min_mib": 0.0, "disk_min_mib": 0.0}
     for key, value in resources.items():
-        if value is None or (key == "root" and value == "by_default"):
+        if value is None:
             continue
         if key in floors:
             if isinstance(value, bool) or not isinstance(value, int | float):
                 raise SpsError("invalid_request", f"resources.{key} must be a number")
             floors[key] = float(value)
         elif key == "arch":
-            wanted = value if isinstance(value, list) else [value]
-            if "amd64" not in wanted:
+            if "amd64" not in _wanted(value):
                 raise SpsError("unsupported", "run.cloud sandboxes are amd64")
+        elif key == "root":
+            # The ask names every way the program may take root; one offered way meets it.
+            if not any(way in ROOT_WAYS for way in _wanted(value)):
+                raise SpsError("unsupported", "run.cloud runs commands as root by default")
+        elif key == "outbound_traffic":
+            # The ask lists every kind of traffic it needs; the class offers all of `OUTBOUND`.
+            if any(kind not in OUTBOUND for kind in _wanted(value)):
+                raise SpsError("unsupported", "run.cloud cannot meet that traffic kind")
+        elif key == "long_running":
+            # A sandbox is never stopped for being idle (`idlePauseSeconds: 0`), so both asks fit.
+            if not isinstance(value, bool):
+                raise SpsError("invalid_request", "resources.long_running must be a boolean")
         else:
             raise SpsError("unsupported", f"run.cloud cannot meet resources.{key}")
     if floors["disk_min_mib"] > 40960:
@@ -142,18 +192,47 @@ def _pick_size(resources: Mapping[str, object]) -> Size:
     raise SpsError("unsupported", "No run.cloud size meets the request")
 
 
-def _plan(request: CreateRequest) -> dict[str, Any]:
+def _check_requirements(requirements: Mapping[str, object]) -> None:
+    """The adapter claims one section, `custom_images`, with the variant of `CUSTOM_IMAGES`."""
+    for gate, wanted in requirements.items():
+        if gate != "custom_images" or not isinstance(wanted, Mapping):
+            raise SpsError("unsupported", f"run.cloud does not claim the section {gate!r}")
+        for knob, value in wanted.items():
+            offered = CUSTOM_IMAGES.get(knob)
+            if isinstance(offered, list):
+                ok = all(item in offered for item in _wanted(value))
+            else:
+                ok = offered is not None and (value == offered or offered in _wanted(value))
+            if not ok:
+                raise SpsError("unsupported", f"run.cloud cannot meet custom_images.{knob}")
+
+
+def _image_meta(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What the adapter stored with a registration, or None for one it did not make."""
+    meta = row.get("metadata")
+    sps = meta.get("sps") if isinstance(meta, Mapping) else None
+    return dict(sps) if isinstance(sps, Mapping) else None
+
+
+def _pull_reference(source: OciSource) -> str:
+    """The image at the caller's digest: a tag in the reference names nothing once the digest
+    does, so it is dropped."""
+    name = source.oci.split("@", 1)[0]
+    head, _, last = name.rpartition("/")
+    if ":" in last:
+        name = f"{head}/{last.split(':', 1)[0]}" if head else last.split(":", 1)[0]
+    return f"{name}@{source.digest}"
+
+
+def _plan(request: CreateRequest, prepared: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The run.cloud create body. `prepared` is the registration of the image the request names."""
     if request.sandbox_class != CLASS:
         raise SpsError("unsupported", f"run.cloud has no class {request.sandbox_class!r}")
     if request.snapshot is not None:
         raise SpsError("unsupported", "This adapter does not claim snapshots")
     if request.secrets:
         raise SpsError("unsupported", "This adapter does not claim hidden_secrets")
-    if request.requirements:
-        gate = next(iter(request.requirements))
-        raise SpsError("unsupported", f"run.cloud does not claim the section {gate!r}")
-    if request.image not in (None, IMAGE):
-        raise SpsError("unsupported", f"run.cloud offers only the {IMAGE!r} image here")
+    _check_requirements(request.requirements)
     if request.at_end != "destroyed":
         raise SpsError("unsupported", "A run.cloud sandbox ends destroyed")
     size = _pick_size(request.resources)
@@ -163,14 +242,26 @@ def _plan(request: CreateRequest) -> dict[str, Any]:
             raise SpsError("invalid_request", "lifetime_seconds must be an integer >= 1")
         if lifetime > MAX_LIFETIME_S:
             raise SpsError("unsupported", f"lifetime is capped at {MAX_LIFETIME_S}s")
+    image = IMAGE
+    env = dict(request.env)
+    tags = dict(request.labels)
+    if any(key.startswith(TAG_PREFIX) for key in tags):
+        raise SpsError("invalid_request", f"Labels starting with {TAG_PREFIX!r} are the adapter's")
+    if prepared is not None:
+        meta = _image_meta(prepared) or {}
+        image = str(prepared.get("ref") or prepared["name"])
+        env = {**dict(meta.get("env") or {}), **env}  # the caller's own env wins
+        tags[TAG_IMAGE] = str(prepared["id"])
+        if meta.get("workdir"):
+            tags[TAG_WORKDIR] = str(meta["workdir"])
     body: dict[str, Any] = {
-        "image": IMAGE,
+        "image": image,
         "cpu": size.cpu,
         "memory": size.memory_mib,
         "idlePauseSeconds": 0,
         "timeoutSeconds": lifetime or 0,
-        "tags": dict(request.labels),
-        "env": dict(request.env),
+        "tags": tags,
+        "env": env,
         "wait": False,
     }
     if lifetime:
@@ -214,6 +305,7 @@ class RuncloudProvider(Provider):
             transport=transport,
             timeout=httpx.Timeout(60.0, connect=10.0),
         )
+        self._workdirs: dict[str, str | None] = {}  # sandbox id -> its image's directory
 
     # -- transport ------------------------------------------------------------
 
@@ -288,7 +380,11 @@ class RuncloudProvider(Provider):
 
     def _to_sandbox(self, raw: Mapping[str, Any]) -> Sandbox:
         state = raw.get("state") or ""
-        mapped = "destroyed" if state in ENDED or state not in _STATES else _STATES[state]
+        # Only the states run.cloud ends a sandbox in are `destroyed`; one this adapter does not
+        # know is a sandbox that has not ended.
+        mapped = "destroyed" if state in ENDED else _STATES.get(state, "running")
+        tags = dict(raw.get("tags") or {})
+        self._workdirs[raw["id"]] = tags.get(TAG_WORKDIR) or None
         created = _time(raw["created_at"])
         timeout = int(raw.get("timeout_seconds") or 0)
         ends = created + timedelta(seconds=timeout) if timeout > 0 else None
@@ -313,7 +409,7 @@ class RuncloudProvider(Provider):
             ),
             region=raw.get("region") or None,
             image=raw.get("image") or None,
-            labels=dict(raw.get("tags") or {}),
+            labels={k: v for k, v in tags.items() if not k.startswith(TAG_PREFIX)},
             created_at=created,
             ends_at=ends,
             at_end=at_end,
@@ -331,6 +427,12 @@ class RuncloudProvider(Provider):
             json=body,
             timeout=httpx.Timeout(timeout_s + 30.0, connect=10.0),
         )
+        if (
+            isinstance(res, dict)
+            and res.get("exit_code") == 127
+            and "python3" in str(res.get("stderr", ""))
+        ):
+            raise _NoPython
         try:
             doc = json.loads(res["stdout"])
         except (TypeError, KeyError, ValueError):
@@ -404,7 +506,7 @@ class RuncloudProvider(Provider):
         return build_discovery(provider_id=self.provider_id, provider_name=self.name)
 
     async def create(self, request: CreateRequest, *, idempotency_key: str) -> Sandbox:
-        body = _plan(request)
+        body = _plan(request, await self._prepared_for_create(request.image))
         body["name"] = _fingerprint(request, body)
         resp = await self._req(
             "POST", BASE, json=body, headers={"Idempotency-Key": idempotency_key}
@@ -423,7 +525,7 @@ class RuncloudProvider(Provider):
             state = raw.get("state")
             if state == "running":
                 return self._to_sandbox(raw)
-            if replay and state in ("pending", "starting"):
+            if replay and state in STARTING:
                 raise SpsError(
                     "conflict",
                     "The first create with this key is in progress",
@@ -431,7 +533,7 @@ class RuncloudProvider(Provider):
                 )
             if replay:
                 return self._to_sandbox(raw)  # the first sandbox, in whatever state it is now
-            if state not in ("pending", "starting"):
+            if state not in STARTING:
                 reason = str(raw.get("last_error") or raw.get("lastError") or state)[:500]
                 await self._req("DELETE", self._path(sandbox_id), ok=(404,))
                 if "capacity" in reason.lower():
@@ -465,7 +567,7 @@ class RuncloudProvider(Provider):
         boxes = [
             self._to_sandbox(item)
             for item in page.get("items") or []
-            if item.get("state") in NOT_ENDED and item.get("created_at")
+            if item.get("state") not in ENDED and item.get("created_at")
         ]
         return SandboxPage(sandboxes=boxes, next_cursor=page.get("nextCursor") or None)
 
@@ -485,11 +587,17 @@ class RuncloudProvider(Provider):
         timeout_ms = request.timeout_ms
         if not 1 <= timeout_ms <= MAX_RUN_S * 1000:
             raise SpsError("invalid_request", f"timeout_ms must be 1 to {MAX_RUN_S * 1000}")
-        spec = self._spec(request.argv, request.cwd, request.env, timeout_ms / 1000)
+        cwd = await self._cwd(sandbox_id, request.cwd)
+        spec = self._spec(request.argv, cwd, request.env, timeout_ms / 1000)
         directory = f"{ROOT}/r/{secrets.token_hex(12)}"
         caps = (limit + 1, limit + 1)  # one byte over the limit shows that it was cut
         wait = min(timeout_ms / 1000 + 2, POLL_S)
-        doc = await self._start(sandbox_id, directory, {**spec, "caps": caps, "remove": True}, wait)
+        try:
+            doc = await self._start(
+                sandbox_id, directory, {**spec, "caps": caps, "remove": True}, wait
+            )
+        except _NoPython:
+            return await self._run_direct(sandbox_id, spec, limit)
         out = bytearray(base64.b64decode(doc["out"]))
         err = bytearray(base64.b64decode(doc["err"]))
         while True:
@@ -654,15 +762,21 @@ class RuncloudProvider(Provider):
             raise SpsError("unsupported", "This adapter does not claim processes.input")
         if request.user is not None:
             raise SpsError("unsupported", "This adapter does not claim user_selection")
-        spec = self._spec(request.argv, request.cwd, request.env, None)
+        cwd = await self._cwd(sandbox_id, request.cwd)
+        spec = self._spec(request.argv, cwd, request.env, None)
         process_id = "p" + secrets.token_hex(12)
         never = 1 << 62
-        await self._start(
-            sandbox_id,
-            f"{ROOT}/p/{process_id}",
-            {**spec, "caps": [never, never], "remove": False},
-            0,
-        )
+        try:
+            await self._start(
+                sandbox_id,
+                f"{ROOT}/p/{process_id}",
+                {**spec, "caps": [never, never], "remove": False},
+                0,
+            )
+        except _NoPython:
+            raise SpsError(
+                "unsupported", "Background processes need python3 in the image"
+            ) from None
         return Process(id=process_id, sandbox_id=sandbox_id, started_at=datetime.now(UTC))
 
     async def process_output(
@@ -684,9 +798,12 @@ class RuncloudProvider(Provider):
             if min(offsets) < 0:
                 raise SpsError("invalid_request", "The cursor is not one this adapter made")
         never = 1 << 62
-        doc = await self._poll(
-            sandbox_id, f"{ROOT}/p/{process_id}", wait_ms / 1000, offsets, (never, never), False
-        )
+        try:
+            doc = await self._poll(
+                sandbox_id, f"{ROOT}/p/{process_id}", wait_ms / 1000, offsets, (never, never), False
+            )
+        except _NoPython:
+            raise SpsError("not_found", f"No process {process_id}") from None
         if doc.get("error"):
             raise SpsError("not_found", f"No process {process_id}")
         done = bool(doc["done"])
@@ -774,6 +891,186 @@ class RuncloudProvider(Provider):
             lines=tuple(lines),
             as_of=as_of,
         )
+
+    # -- defaults from the image ----------------------------------------------
+
+    async def _cwd(self, sandbox_id: str, cwd: str | None) -> str | None:
+        """The directory a command runs in: the caller's, else the image's working directory."""
+        if cwd is not None:
+            return cwd
+        if sandbox_id not in self._workdirs:
+            self._to_sandbox(await self._sandbox(sandbox_id))  # fills the cache from the tags
+        return self._workdirs.get(sandbox_id)
+
+    async def _run_direct(self, sandbox_id: str, spec: Mapping[str, Any], limit: int) -> RunResult:
+        """`run` on an image without `python3`: one exec call that returns the output as text."""
+        timeout_s = max(1, min(math.ceil(spec["timeout"]), DIRECT_RUN_S))
+        body: dict[str, Any] = {
+            "cmd": spec["argv"],
+            "env": spec["env"],
+            "timeout_seconds": timeout_s,
+        }
+        if spec["cwd"] is not None:
+            body["cwd"] = spec["cwd"]
+        res = await self._json(
+            "POST",
+            self._path(sandbox_id, "/exec"),
+            json=body,
+            timeout=httpx.Timeout(timeout_s + 30.0, connect=10.0),
+        )
+        code = int(res.get("exit_code", 1))
+        stderr = str(res.get("stderr") or "")
+        timed_out = code == -1 and "guestagent: timeout" in stderr
+        out = str(res.get("stdout") or "").encode()
+        err = stderr.encode()
+        return RunResult(
+            exit_code=None if timed_out else code,
+            stdout=out[:limit].decode("utf-8", "replace"),
+            stderr=err[:limit].decode("utf-8", "replace"),
+            stdout_truncated=len(out) > limit,
+            stderr_truncated=len(err) > limit,
+            timed_out=timed_out,
+        )
+
+    # -- prepared images ------------------------------------------------------
+
+    @staticmethod
+    def _to_prepared(row: Mapping[str, Any]) -> PreparedImage:
+        meta = _image_meta(row) or {}
+        state = {"building": "preparing", "ready": "ready"}.get(str(row.get("state")), "failed")
+        error = None
+        if state == "failed":
+            reason = str(row.get("error") or "run.cloud could not build the image")[:1000]
+            error = SpsError("provider_error", reason, outcome="failed")
+        # A run.cloud image boots a sandbox of any size, so a prepared image binds none.
+        return PreparedImage(
+            id=str(row["id"]),
+            state=state,
+            error=error,
+            resources=None,
+            stored_bytes=None,
+            labels=dict(meta.get("labels") or {}),
+            created_at=_time(row["createdAt"]),
+        )
+
+    async def _image_row(self, image_id: str) -> dict[str, Any]:
+        row = await self._json("GET", f"{IMAGES}/{quote(image_id, safe='')}")
+        if _image_meta(row) is None:
+            raise SpsError("not_found", f"No prepared image {image_id}")
+        return row
+
+    async def _prepared_for_create(self, image: object) -> dict[str, Any] | None:
+        """The registration of the image a create names, or None for the ready-made image."""
+        if image is None or image == IMAGE:
+            return None
+        if not (
+            isinstance(image, Mapping)
+            and set(image) == {"provider_artifact"}
+            and isinstance(image["provider_artifact"], str)
+        ):
+            raise SpsError(
+                "unsupported", f"run.cloud starts from {IMAGE!r} or from an image it prepared"
+            )
+        row = await self._image_row(image["provider_artifact"])
+        if row.get("state") == "building":
+            raise SpsError("conflict", "The image is still being prepared", retry_after_seconds=5)
+        if row.get("state") != "ready":
+            raise SpsError("invalid_request", "The image failed to prepare")
+        return row
+
+    async def image_prepare(
+        self,
+        request: ImageRequest,
+        *,
+        context: AsyncIterable[bytes] | None = None,
+        context_size: int | None = None,
+        idempotency_key: str,
+    ) -> PreparedImage:
+        # POST /run-cloud/images registers the image under a name made from the key, so a repeat
+        # with the key returns the same registration; its metadata holds a digest of the request
+        # to tell a repeat from another request. run.cloud reads none of the config from a
+        # registry: the adapter stores what the caller resolved.
+        del context_size
+        source = request.source
+        if context is not None:
+            raise SpsError("invalid_request", "Only a Dockerfile takes a build context")
+        if isinstance(source, DockerfileSource):
+            raise SpsError("unsupported", "run.cloud builds no Dockerfile")
+        if not isinstance(source, OciSource):
+            raise SpsError("unsupported", "run.cloud prepares only public OCI images")
+        if not _DIGEST.match(source.digest):
+            raise SpsError("invalid_request", "digest must be sha256: and 64 lowercase hex digits")
+        bound = request.resources
+        if bound is not None and any(
+            v is not None
+            for v in (bound.cpu, bound.memory_mib, bound.disk_mib, bound.region, bound.kernel)
+        ):
+            raise SpsError("unsupported", "A run.cloud image boots a sandbox of any size")
+        config = source.config
+        if config.user not in _ROOT_USERS:
+            raise SpsError("unsupported", "run.cloud runs commands as root")
+        workdir = config.workdir or None
+        if workdir is not None and (not workdir.startswith("/") or len(workdir) > MAX_TAG_VALUE):
+            raise SpsError(
+                "unsupported", f"workdir must be an absolute path of at most {MAX_TAG_VALUE} chars"
+            )
+        raw = json.dumps(to_json(request), sort_keys=True, separators=(",", ":"), default=str)
+        fingerprint = hashlib.sha256(raw.encode()).hexdigest()
+        meta = {
+            "sps": {
+                "fingerprint": fingerprint,
+                "labels": dict(request.labels),
+                "env": dict(config.env),
+                "workdir": workdir,
+            }
+        }
+        name = "sps-" + hashlib.sha256(idempotency_key.encode()).hexdigest()[:40]
+        row = await self._json(
+            "POST",
+            IMAGES,
+            json={"ref": _pull_reference(source), "name": name, "metadata": meta},
+        )
+        if (_image_meta(row) or {}).get("fingerprint") != fingerprint:
+            raise SpsError("conflict", "Idempotency-Key was used with a different request")
+        return self._to_prepared(row)
+
+    async def image_get(self, image_id: str) -> PreparedImage:
+        return self._to_prepared(await self._image_row(image_id))
+
+    async def image_list(
+        self,
+        *,
+        labels: Mapping[str, str] | None = None,
+        cursor: str | None = None,
+        limit: int = 100,
+    ) -> ImagePage:
+        # GET /run-cloud/images lists every registration of the account in one page, oldest
+        # first; the labels and the page are applied here. The cursor is an offset.
+        if not 1 <= limit <= LIST_LIMIT:
+            raise SpsError("invalid_request", f"limit must be 1 to {LIST_LIMIT}")
+        start = 0
+        if cursor:
+            if not cursor.isdigit():
+                raise SpsError("invalid_request", "The cursor is not one this adapter made")
+            start = int(cursor)
+        page = await self._json("GET", IMAGES)
+        wanted = dict(labels or {})
+        found = [
+            self._to_prepared(row)
+            for row in page.get("items") or []
+            if _image_meta(row) is not None
+        ]
+        found = [i for i in found if all(i.labels.get(k) == v for k, v in wanted.items())]
+        end = start + limit
+        return ImagePage(
+            images=found[start:end], next_cursor=str(end) if end < len(found) else None
+        )
+
+    async def image_delete(self, image_id: str) -> ImageDeleteResult:
+        # DELETE removes the registration, so a create that names the image is `not_found`.
+        # A sandbox started from it keeps running. A repeat finds nothing, which is a success.
+        await self._req("DELETE", f"{IMAGES}/{quote(image_id, safe='')}", ok=(404,))
+        return ImageDeleteResult(id=image_id, state="deleted")
 
     async def aclose(self) -> None:
         await self._http.aclose()

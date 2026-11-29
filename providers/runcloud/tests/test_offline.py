@@ -26,6 +26,10 @@ import httpx
 import pytest
 from sandbox_provider_spec.v1 import (
     CreateRequest,
+    DockerfileSource,
+    ImageConfig,
+    ImageRequest,
+    OciSource,
     ProcessStartRequest,
     RunRequest,
     SpsError,
@@ -54,11 +58,15 @@ class FakeRunCloud:
         self.now = datetime(2026, 11, 22, 10, 0, tzinfo=UTC)
         self.billed_seconds = 100
         self.costs: dict[str, dict[str, Any]] | None = None  # None: a deployment without /cost
+        self.images: dict[str, dict[str, Any]] = {}  # registration id -> row
+        self.no_python: set[str] = set()  # images whose sandboxes have no python3
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.headers.get("authorization") != f"Bearer {TOKEN}":
             return httpx.Response(401, json={"error": "Unauthorized"})
         parts = [p for p in request.url.path.split("/") if p]
+        if parts[:2] == ["run-cloud", "images"]:
+            return self._images(request, parts[2:])
         if parts[:2] != ["run-cloud", "sandboxes"]:
             return httpx.Response(404, json={"error": "Not found"})
         if len(parts) == 2:
@@ -84,7 +92,7 @@ class FakeRunCloud:
             return httpx.Response(409, json={"error": f"sandbox is {box['state']}, not running"})
         body = json.loads(request.content)
         if action == "exec":
-            return self._exec(body)
+            return self._exec(body, box)
         if action == "fs":
             return self._fs(box["id"], body)
         return httpx.Response(404, json={"error": "Not found"})
@@ -107,6 +115,7 @@ class FakeRunCloud:
             "created_at": _iso(self.now),
             "cpu_used_usec": 4_000_000,
             "tags": body.get("tags", {}),
+            "env": body.get("env", {}),
         }
         if body.get("name"):
             box["name"] = body["name"]
@@ -116,6 +125,39 @@ class FakeRunCloud:
         if key:
             self.keys[key] = sandbox_id
         return httpx.Response(202, json={**box, "state": "pending", "tags": None})
+
+    def _images(self, request: httpx.Request, rest: list[str]) -> httpx.Response:
+        for row in self.images.values():  # every build finishes before the next call
+            row["state"] = "ready"
+        if not rest:
+            if request.method == "GET":
+                return httpx.Response(200, json={"items": list(self.images.values())})
+            body = json.loads(request.content)
+            name = body.get("name") or body["ref"]
+            for row in self.images.values():
+                if row["name"] == name:
+                    if row["ref"] != body["ref"]:
+                        return httpx.Response(409, json={"error": "different ref"})
+                    return httpx.Response(200, json=row)
+            row = {
+                "id": str(uuid.uuid4()),
+                "name": name,
+                "ref": body["ref"],
+                "digest": None,
+                "state": "building",
+                "error": None,
+                "metadata": body.get("metadata"),
+                "createdAt": _iso(self.now),
+            }
+            self.images[row["id"]] = row
+            return httpx.Response(202, json=row)
+        row = self.images.get(rest[0])
+        if row is None:
+            return httpx.Response(404, json={"error": "Not found"})
+        if request.method == "DELETE":
+            del self.images[rest[0]]
+            return httpx.Response(204)
+        return httpx.Response(200, json=row)
 
     def _list(self, request: httpx.Request) -> httpx.Response:
         wanted = [tuple(t.split(":", 1)) for t in request.url.params.get_list("tag")]
@@ -133,11 +175,22 @@ class FakeRunCloud:
         box["destroyed_at"] = _iso(self.now)
         return httpx.Response(202, json={**box, "state": "destroying"})
 
-    def _exec(self, body: dict[str, Any]) -> httpx.Response:
+    def _exec(self, body: dict[str, Any], box: dict[str, Any]) -> httpx.Response:
         argv = [a.replace(ROOT, str(self.root)) for a in body["cmd"]]
-        assert argv[:2] == ["python3", "-c"]
+        if argv[0] == "python3":
+            if box["image"] in self.no_python:
+                stderr = 'guestagent: exec: "python3": executable file not found in $PATH\n'
+                return httpx.Response(200, json={"exit_code": 127, "stdout": "", "stderr": stderr})
+            argv = [sys.executable, *argv[1:]]
+        env = {"PATH": "/usr/bin:/bin", **box.get("env", {}), **body.get("env", {})}
         done = subprocess.run(
-            [sys.executable, *argv[1:]], capture_output=True, text=True, timeout=120, check=False
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            cwd=body.get("cwd") or None,
+            env=env,
         )
         return httpx.Response(
             200, json={"exit_code": done.returncode, "stdout": done.stdout, "stderr": done.stderr}
@@ -253,6 +306,10 @@ def test_repeated_key_returns_the_first_sandbox_or_conflict(cloud: FakeRunCloud)
         CreateRequest(resources={"cpu_min": 64}),
         CreateRequest(resources={"region": "eu"}),
         CreateRequest(requirements={"snapshots": {}}),
+        CreateRequest(requirements={"custom_images": {"runs_entrypoint": True}}),
+        CreateRequest(resources={"root": ["sudo"]}),
+        CreateRequest(resources={"arch": "arm64"}),
+        CreateRequest(image={"dockerfile": "FROM alpine"}),
     ],
 )
 def test_unmet_requests_are_unsupported(cloud: FakeRunCloud, request_: CreateRequest) -> None:
@@ -432,5 +489,140 @@ def test_cost_reads_the_billed_record_and_falls_back_without_it(cloud: FakeRunCl
         assert sum(line.amount_usd for line in cost.lines) == cost.total_usd
         assert cost.lines[1].quantity == Decimal("200.5") and cost.lines[1].unit == "gib_second"
         assert all(line.end == datetime(2026, 11, 22, 10, 5, tzinfo=UTC) for line in cost.lines)
+
+    go(main())
+
+
+def test_asks_that_discovery_states_are_met(cloud: FakeRunCloud) -> None:
+    async def main() -> None:
+        p = provider(cloud)
+        resources = {
+            "long_running": True,
+            "outbound_traffic": ["http", "any_tcp", "udp"],
+            "root": ["by_default", "sudo"],
+            "arch": ["amd64"],
+            "cpu_min": 1,
+        }
+        requirements = {"custom_images": {"source": "oci", "prepared": True}}
+        box = await p.create(
+            CreateRequest(resources=resources, requirements=requirements),
+            idempotency_key="key-asks",
+        )
+        assert box.state == "running"
+        await p.create(
+            CreateRequest(resources={"long_running": False, "root": "by_default"}),
+            idempotency_key="key-asks-2",
+        )
+
+    go(main())
+
+
+def test_an_unknown_state_has_not_ended(cloud: FakeRunCloud) -> None:
+    async def main() -> None:
+        p, sid = await _created(cloud)
+        cloud.sandboxes[sid]["state"] = "some_new_state"
+        assert (await p.get(sid)).state == "running"
+        assert [b.id for b in (await p.list()).sandboxes] == [sid]
+        cloud.sandboxes[sid]["state"] = "failed"
+        assert (await p.get(sid)).state == "destroyed"
+
+    go(main())
+
+
+DIGEST = "sha256:" + "a" * 64
+
+
+def _image(tmp: Path, **labels: str) -> ImageRequest:
+    config = ImageConfig(env={"IMG": "1", "X": "image"}, workdir=str(tmp), cmd=["/bin/sh"])
+    return ImageRequest(
+        source=OciSource(oci="docker.io/library/alpine:3.20", digest=DIGEST, config=config),
+        labels=labels,
+    )
+
+
+def test_prepared_image_lifecycle(cloud: FakeRunCloud, tmp_path: Path) -> None:
+    async def main() -> None:
+        p = provider(cloud)
+        image = await p.image_prepare(_image(tmp_path, case="a"), idempotency_key="img-1")
+        assert image.state == "preparing" and image.labels == {"case": "a"}
+        posted = next(iter(cloud.images.values()))
+        assert posted["ref"] == f"docker.io/library/alpine@{DIGEST}"
+        assert (await p.image_get(image.id)).state == "ready"
+        await p.image_prepare(_image(tmp_path, case="b"), idempotency_key="img-2")
+        listed = await p.image_list(labels={"case": "a"})
+        assert [i.id for i in listed.images] == [image.id]
+        assert len((await p.image_list()).images) == 2
+
+        box = await p.create(
+            CreateRequest(
+                image={"provider_artifact": image.id}, env={"X": "caller"}, labels={"l": "1"}
+            ),
+            idempotency_key="key-from-image",
+        )
+        sent = cloud.creates[-1]
+        assert sent["image"] == f"docker.io/library/alpine@{DIGEST}"
+        assert sent["env"] == {"IMG": "1", "X": "caller"}
+        assert box.labels == {"l": "1"}  # the adapter's own tags are not labels
+        res = await p.run(box.id, RunRequest(argv=["sh", "-c", "pwd; echo $IMG $X"]))
+        assert res.stdout == f"{tmp_path}\n1 caller\n"
+        res = await p.run(box.id, RunRequest(argv=["pwd"], cwd="/"))
+        assert res.stdout == "/\n"
+        fresh = provider(cloud)  # no cache: the directory comes from the sandbox's tags
+        res = await fresh.run(box.id, RunRequest(argv=["pwd"]))
+        assert res.stdout == f"{tmp_path}\n"
+
+        assert (await p.image_delete(image.id)).state == "deleted"
+        with pytest.raises(SpsError) as error:
+            await p.image_get(image.id)
+        assert error.value.code == "not_found"
+        with pytest.raises(SpsError) as error:
+            await p.create(
+                CreateRequest(image={"provider_artifact": image.id}), idempotency_key="key-gone"
+            )
+        assert error.value.code == "not_found"
+        assert (await p.image_delete(image.id)).state == "deleted"
+
+    go(main())
+
+
+def test_prepare_is_idempotent_and_refuses_what_it_cannot_do(
+    cloud: FakeRunCloud, tmp_path: Path
+) -> None:
+    async def main() -> None:
+        p = provider(cloud)
+        first = await p.image_prepare(_image(tmp_path), idempotency_key="same")
+        second = await p.image_prepare(_image(tmp_path), idempotency_key="same")
+        assert first.id == second.id and len(cloud.images) == 1
+        with pytest.raises(SpsError) as error:
+            await p.image_prepare(_image(tmp_path, other="x"), idempotency_key="same")
+        assert error.value.code == "conflict"
+        root_user = ImageRequest(
+            source=OciSource(oci="alpine", digest=DIGEST, config=ImageConfig(user="1000"))
+        )
+        dockerfile = ImageRequest(source=DockerfileSource(dockerfile="FROM alpine"))
+        for request in (root_user, dockerfile):
+            with pytest.raises(SpsError) as error:
+                await p.image_prepare(request, idempotency_key=uuid.uuid4().hex)
+            assert error.value.code == "unsupported"
+        with pytest.raises(SpsError) as error:
+            await p.image_get(str(uuid.uuid4()))
+        assert error.value.code == "not_found"
+
+    go(main())
+
+
+def test_run_without_python3_execs_directly(cloud: FakeRunCloud, tmp_path: Path) -> None:
+    async def main() -> None:
+        p = provider(cloud)
+        image = await p.image_prepare(_image(tmp_path), idempotency_key="nopy")
+        cloud.no_python.add(f"docker.io/library/alpine@{DIGEST}")
+        box = await p.create(
+            CreateRequest(image={"provider_artifact": image.id}), idempotency_key="key-nopy"
+        )
+        res = await p.run(box.id, RunRequest(argv=["sh", "-c", "pwd; echo e >&2; exit 4"]))
+        assert (res.exit_code, res.stdout, res.stderr) == (4, f"{tmp_path}\n", "e\n")
+        with pytest.raises(SpsError) as error:
+            await p.process_start(box.id, ProcessStartRequest(argv=["sleep", "1"]))
+        assert error.value.code == "unsupported"
 
     go(main())
