@@ -31,7 +31,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: uv run --locked python scripts/check_spec_wheels.py
-      - name: Offline tests and the cost check of each changed provider
+      - name: Offline tests and the discovery check (cost, prepared images) of each changed provider
         run: |
           set -eu
           providers=$(git diff --name-only "origin/$BASE_REF...HEAD" \
@@ -39,5 +39,5 @@ jobs:
           for p in $providers; do
             [ -d "providers/$p" ] || continue
             uv run --locked --project "providers/$p" pytest "providers/$p/tests" -q
-            uv run --locked --project "providers/$p" python scripts/check_cost.py "$p"
+            uv run --locked --project "providers/$p" python scripts/check_discovery.py "$p"
           done
