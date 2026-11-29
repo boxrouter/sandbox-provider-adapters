@@ -7,8 +7,6 @@
 > 2. **Write an adapter and we host it.** If you cannot run a server, add an adapter to this repository. After we review and merge it, BoxRouter runs it.
 > 3. **Ask us, if your API is public.** We write it for you. This usually takes longer, because we fit it in around other work.
 >
-> BoxRouter runs its own standard image on every provider, so custom images are required ([why, and what it needs](https://boxrouter.ai/docs/providers/standard-image)).
->
 > [CONTRIBUTING.md](CONTRIBUTING.md) lists the steps from application to going live.
 
 This repository holds contributed provider integrations for the [Sandbox Provider Spec](https://github.com/boxrouter/sandbox-provider-spec) (SPS). SPS defines the standard interface (the Provider API) and capability declarations for code execution sandboxes; this repository packages the provider implementations and releases them for tools and consumers that speak SPS.

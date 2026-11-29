@@ -177,10 +177,8 @@ MANIFEST_FIELDS = ("provider_id", "name", "spec_version", "credential_fields", "
 
 #: The Provider API version a contributed provider states: the newest minor. 1.1 requires `cost`,
 #: which BoxRouter needs to offer a provider to customers who pay with credits, not only to those
-#: who bring their own key; 1.2 requires prepared images on every Linux class, because BoxRouter
-#: runs its own standard image on every provider. A folder BoxRouter publishes from its own source
-#: is exempt.
-SPEC_VERSION = "1.2"
+#: who bring their own key. A folder BoxRouter publishes from its own source is exempt.
+SPEC_VERSION = "1.1"
 
 
 def check_spec_version(provider: str, document: dict, name: str) -> list[str]:
@@ -188,7 +186,7 @@ def check_spec_version(provider: str, document: dict, name: str) -> list[str]:
         return []
     return [
         f"{provider}: {name} spec_version must be {SPEC_VERSION!r}, found "
-        f"{document['spec_version']!r} (Provider API {SPEC_VERSION} requires cost and prepared images)"
+        f"{document['spec_version']!r} (Provider API {SPEC_VERSION} requires cost)"
     ]
 
 

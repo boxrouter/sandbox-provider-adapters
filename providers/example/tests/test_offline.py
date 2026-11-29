@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import threading
 import uuid
@@ -24,7 +25,13 @@ import pytest
 import websockets.exceptions
 from sandbox_provider_spec.v1 import (
     CreateRequest,
+    DockerfileSource,
+    ImageConfig,
+    ImageRequest,
+    OciSource,
+    PrivateOciSource,
     ProcessStartRequest,
+    RegistryCredentials,
     RunRequest,
     SnapshotRequest,
     SpsError,
@@ -67,6 +74,7 @@ class FakeCloud:
         self.resizes: list[tuple[str, dict[str, Any]]] = []
         self.posts = 0
         self.image_posts: list[dict[str, Any]] = []
+        self.builds: list[dict[str, Any]] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if not request.headers.get("x-api-key"):
@@ -90,7 +98,7 @@ class FakeCloud:
                 machine["ended"] = self._now()
                 return self._json(200, {"status": "ended"})
         if rest == ["exec"] and request.method == "POST":
-            return self._exec(request)
+            return self._exec(request, machine)
         if rest == ["fs"] and request.url.params.get("op") == "ls":
             return self._ls(request, machine["machine_id"])
         if rest == ["fs"]:
@@ -140,7 +148,26 @@ class FakeCloud:
         self.images[image["image_id"]] = image
         return self._json(201, self._image(image))
 
+    def _build(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        self.builds.append(body)
+        image = {
+            "image_id": "i-" + uuid.uuid4().hex[:8],
+            "machine_id": None,
+            "status": "ready",
+            "created": self._now(),
+            "cpu": None,
+            "memory_mb": None,
+            "size_bytes": 3 << 20,
+            "tags": dict(body.get("tags") or {}),
+            "deleted": None,
+        }
+        self.images[image["image_id"]] = image
+        return self._json(201, self._image(image))
+
     def _images(self, request: httpx.Request, segments: list[str]) -> httpx.Response:
+        if len(segments) == 1 and request.method == "POST":
+            return self._build(request)
         if len(segments) == 1:
             wanted = [tag.split(":", 1) for tag in request.url.params.get_list("tag")]
             machine = request.url.params.get("machine")
@@ -218,9 +245,10 @@ class FakeCloud:
             return self._json(200, {"machines": found, "next_page_token": None})
         return self._error(405, "invalid_request", "method not allowed")
 
-    def _exec(self, request: httpx.Request) -> httpx.Response:
+    def _exec(self, request: httpx.Request, machine: dict[str, Any]) -> httpx.Response:
         body = json.loads(request.content)
         cmd = body["cmd"]
+        env = {**machine["env"], **dict(body.get("env") or {})}
         if cmd[:2] == ["python3", "-c"] and "isdir" in cmd[2]:  # the adapter's cwd probe
             return self._json(
                 200,
@@ -232,12 +260,50 @@ class FakeCloud:
             return self._json(200, {"code": None, "out": "", "err": "", "killed": True})
         if cmd == ["shout"]:
             return self._json(200, {"code": 2, "out": "", "err": "x" * 40, "killed": False})
+        if cmd[:2] == ["mkdir", "-p"] and len(cmd) == 3:
+            parts = [part for part in cmd[2].split("/") if part]
+            for end in range(1, len(parts) + 1):
+                self.special.setdefault((machine["machine_id"], "/" + "/".join(parts[:end])), "dir")
+            return self._json(200, {"code": 0, "out": "", "err": "", "killed": False})
+        if cmd[:2] == ["bash", "-c"] and len(cmd) >= 3:
+            script = cmd[2]
+            count = re.fullmatch(r'printf %s "\$(\w+)" \| wc -c', script)
+            if count:
+                name = count.group(1)
+                value = ""
+                if name.isdigit():
+                    value = cmd[3 + int(name)] if len(cmd) > 3 + int(name) else ""
+                else:
+                    value = env.get(name, "")
+                return self._json(
+                    200,
+                    {
+                        "code": 0,
+                        "out": str(len(value.encode())),
+                        "err": "",
+                        "killed": False,
+                    },
+                )
+            zeros = re.fullmatch(r"head -c (\d+) /dev/zero \| tr '\\0' x", script)
+            if zeros:
+                return self._json(
+                    200,
+                    {"code": 0, "out": "x" * int(zeros.group(1)), "err": "", "killed": False},
+                )
+            euros = re.fullmatch(r'printf "\\u20ac%\.0s" \{1\.\.(\d+)\}', script)
+            if euros:
+                return self._json(
+                    200,
+                    {"code": 0, "out": "€" * int(euros.group(1)), "err": "", "killed": False},
+                )
         return self._json(200, {"code": 0, "out": "", "err": "", "killed": False})
 
     def _fs(self, request: httpx.Request, machine: dict[str, Any]) -> httpx.Response:
         path = request.url.params["path"]
         if request.method == "PUT":
             data = _drain(request.stream)
+            if self._kind(machine["machine_id"], path) == "dir":
+                return self._error(400, "invalid_request", f"{path} is a directory")
             self.files[(machine["machine_id"], path)] = data
             return self._json(200, {"path": path, "size": len(data)})
         if request.method == "GET":
@@ -334,6 +400,10 @@ class FakeCloud:
         }
         if body["cmd"] == ["count"]:
             self.jobs[jid].update({"out": "1\n2\n", "err": "e\n"})
+        elif body["cmd"][:2] == ["bash", "-c"]:
+            euros = re.fullmatch(r"printf '€%\.0s' \{1\.\.(\d+)\}", body["cmd"][2])
+            if euros:
+                self.jobs[jid].update({"out": "€" * int(euros.group(1))})
         return self._json(200, {"job_id": jid})
 
     def _job_log(self, jid: str) -> httpx.Response:
@@ -463,6 +533,19 @@ def test_create_picks_the_first_size_that_meets_the_floors() -> None:
         idempotency_key="key-0002",
     )
     assert box.size.cpu == 2 and box.size.memory_mib == 2048
+
+
+def test_a_create_at_boxrouters_size_less_default_is_served() -> None:
+    # BoxRouter's create that names no size asks for this (`x-boxrouter-default-resources` in its
+    # OpenAPI) and prepares its standard image at it; Cloud's go-live gate reads the asks from
+    # there and holds a provider whose classes cannot meet them.
+    box = call(
+        make_provider(FakeCloud()),
+        "create",
+        CreateRequest(resources={"cpu_min": 2, "memory_min_mib": 4096}),
+        idempotency_key="key-0009",
+    )
+    assert (box.size.cpu, box.size.memory_mib) == (2, 4096)
 
 
 def test_idempotent_replay_returns_the_same_sandbox() -> None:
@@ -759,18 +842,9 @@ def _write(provider: ExampleProvider, box_id: str, path: str, data: bytes) -> No
 
 def test_discovery_claims_all_four_directory_operations() -> None:
     doc = call(make_provider(FakeCloud()), "discovery")
-    assert tuple(doc.classes[0].operations) == (
-        "files.list",
-        "files.mkdir",
-        "files.remove",
-        "files.exists",
-    )
-    assert to_json(doc)["classes"][0]["operations"] == [
-        "files.list",
-        "files.mkdir",
-        "files.remove",
-        "files.exists",
-    ]
+    directory = ("files.list", "files.mkdir", "files.remove", "files.exists")
+    assert tuple(doc.classes[0].operations)[:4] == directory
+    assert to_json(doc)["classes"][0]["operations"][:4] == list(directory)
 
 
 def test_files_list_types_sizes_and_order() -> None:
@@ -1076,3 +1150,120 @@ def test_terminal_open_of_an_unknown_machine_is_not_found() -> None:
     with pytest.raises(SpsError) as error:
         call(provider, "terminal_open", "m-none", TerminalRequest())
     assert error.value.code == "not_found"
+
+
+# -- prepared images (section 19) ------------------------------------------------------------------
+
+DIGEST = "sha256:" + "a" * 64
+OCI = OciSource(
+    f"registry.example.test/team/tool:3@{DIGEST}",
+    DIGEST,
+    ImageConfig(env={"PATH": "/usr/bin:/bin", "MODE": "x"}, workdir="/srv", user="1000"),
+)
+
+
+def prepare(provider: ExampleProvider, key: str = "image-0001", **labels: str) -> Any:
+    return call(provider, "image_prepare", ImageRequest(OCI, labels=labels), idempotency_key=key)
+
+
+def test_discovery_offers_prepared_images_on_its_linux_class() -> None:
+    data = to_json(call(make_provider(FakeCloud()), "discovery"))
+    assert data["spec_version"] == "1.1"
+    klass = data["classes"][0]
+    assert {"image.prepare", "image.get", "image.list", "image.delete"} <= set(klass["operations"])
+    assert klass["gates"]["custom_images"] == [{"source": "oci", "prepared": True}]
+    assert data["limits"]["image_context_bytes"] >= 512 * 1024 * 1024
+    assert "image.cost" not in klass["operations"]  # Example Cloud does not charge for images
+
+
+def test_image_prepare_pulls_at_the_digest_with_the_callers_settings() -> None:
+    cloud = FakeCloud()
+    provider = make_provider(cloud)
+    image = prepare(provider, team="x", **{"k/slash": "v"})
+    sent = cloud.builds[0]
+    # The tag in the reference names nothing once the digest does; the settings are the caller's.
+    assert sent["pull"] == f"registry.example.test/team/tool@{DIGEST}"
+    assert (sent["env"], sent["dir"], sent["user"]) == (
+        {"PATH": "/usr/bin:/bin", "MODE": "x"},
+        "/srv",
+        "1000",
+    )
+    assert (image.state, image.resources, image.stored_bytes) == ("ready", None, 3 << 20)
+    assert image.labels == {"team": "x", "k/slash": "v"}
+    assert call(provider, "image_get", image.id) == image
+
+
+def test_image_prepare_is_idempotent_and_refuses_another_request_with_the_key() -> None:
+    cloud = FakeCloud()
+    provider = make_provider(cloud)
+    first = prepare(provider, a="1")
+    assert prepare(provider, a="1") == first and len(cloud.builds) == 1
+    with pytest.raises(SpsError) as error:
+        prepare(provider, a="2")
+    assert error.value.code == "conflict"
+
+
+def test_images_and_snapshots_stay_apart() -> None:
+    provider = make_provider(FakeCloud())
+    box = call(provider, "create", CreateRequest(), idempotency_key="key-0040")
+    snap = snapshot_of(provider, box.id, key="snap-0040", team="x")
+    image = prepare(provider, key="image-0040", team="x")
+    assert [i.id for i in call(provider, "image_list", labels={"team": "x"}).images] == [image.id]
+    assert [s.id for s in call(provider, "snapshot_list", labels={"team": "x"}).snapshots] == [
+        snap.id
+    ]
+    for method, other in (("image_get", snap.id), ("snapshot_get", image.id)):
+        with pytest.raises(SpsError) as error:
+            call(provider, method, other)
+        assert error.value.code == "not_found"
+
+
+def test_a_create_starts_from_a_prepared_image_until_it_is_deleted() -> None:
+    cloud = FakeCloud()
+    provider = make_provider(cloud)
+    image = prepare(provider)
+    artifact = {"provider_artifact": image.id, "provider": "example"}
+    box = call(
+        provider,
+        "create",
+        CreateRequest(
+            image=artifact, requirements={"custom_images": {"source": "oci", "prepared": True}}
+        ),
+        idempotency_key="key-0041",
+    )
+    assert cloud.created_from[-1] == image.id and box.image == image.id
+    assert call(provider, "image_delete", image.id).state == "deleted"
+    assert call(provider, "image_delete", image.id).state == "deleted"  # a repeat succeeds
+    for method, args in (("image_get", (image.id,)), ("image_delete", ("i-none",))):
+        with pytest.raises(SpsError) as error:
+            call(provider, method, *args)
+        assert error.value.code == "not_found"
+    with pytest.raises(SpsError) as error:
+        call(provider, "create", CreateRequest(image=artifact), idempotency_key="key-0042")
+    assert error.value.code == "not_found"
+
+
+def test_image_prepare_refuses_what_example_cloud_cannot_build() -> None:
+    provider = make_provider(FakeCloud())
+    private = PrivateOciSource(OCI.oci, DIGEST, OCI.config, RegistryCredentials("u", "p"))
+
+    async def context() -> Any:
+        yield b"tar"
+
+    cases = [
+        (ImageRequest(DockerfileSource("FROM scratch")), None, "unsupported"),
+        (ImageRequest(private), None, "unsupported"),
+        (ImageRequest(OCI), context(), "invalid_request"),  # a context goes only with a Dockerfile
+    ]
+    for request, stream, code in cases:
+        with pytest.raises(SpsError) as error:
+            call(provider, "image_prepare", request, context=stream, idempotency_key="image-0050")
+        assert error.value.code == code, request
+    with pytest.raises(SpsError) as error:
+        call(
+            provider,
+            "create",
+            CreateRequest(requirements={"custom_images": {"prepared": False}}),
+            idempotency_key="key-0051",
+        )
+    assert error.value.code == "unsupported"

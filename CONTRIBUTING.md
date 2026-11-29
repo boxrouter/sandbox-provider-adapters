@@ -3,7 +3,7 @@
 ## How a provider goes live
 
 1. **Apply.** Send the form at <https://boxrouter.ai/providers>. Say which option in step 2 you want. We reply by email.
-2. **Choose who hosts it.** In the first two options, you run the tester on your own account until it passes. Custom images are required: BoxRouter runs its own standard image on every provider ([Custom images are required](https://boxrouter.ai/docs/providers/standard-image)).
+2. **Choose who hosts it.** In the first two options, you run the tester on your own account until it passes. Custom images are optional: without them, your sandboxes serve only the requests that ask for your own image ([The Standard Image](https://boxrouter.ai/docs/providers/standard-image)).
    - **Host it yourself (preferred).** Serve SPS from your own server and [register its URL](#add-a-native-endpoint). This is the fastest to review, because there is no adapter code to read.
    - **Write an adapter and we host it.** If you cannot run a server, [add an adapter](#add-a-provider) to this repository. After we review and merge it, BoxRouter runs it.
    - **Ask us, if your API is public.** We write it for you. This usually takes longer, because we fit it in around other work.
@@ -13,15 +13,6 @@
 
 The [implement guide](https://boxrouter.ai/docs/providers/implement) takes a provider to a passing tester run; the rest of this page is step 3 in detail.
 
-## Custom images
-
-BoxRouter runs its own standard image on every provider, so custom images are required: every Linux
-class prepares an image that BoxRouter brings (`image.prepare`, `image.get`, `image.list` and
-`image.delete`) and starts sandboxes from it. [Custom Images Are Required](https://boxrouter.ai/docs/providers/standard-image) says why, what the
-image needs, and how to test it before you apply. A provider whose sandboxes run only its own images
-stays off, and the tester fails a provider that states the current minor without them
-(`operation images differs`).
-
 ## Add a provider
 
 This section is for an adapter that BoxRouter hosts. If you can run your own server, which we
@@ -29,14 +20,13 @@ prefer, [add a native endpoint](#add-a-native-endpoint) instead.
 
 An adapter implements the [Sandbox Provider Spec](https://github.com/boxrouter/sandbox-provider-spec)
 (SPS) operations over the provider's own API. Its manifest states the newest Provider API minor
-version as `spec_version` (`"1.2"` today), and `checks.yml` refuses any other value.
+version as `spec_version` (`"1.1"` today), and `checks.yml` refuses any other value.
 
 That minor version requires `cost`: what each sandbox cost, from your own records. BoxRouter bills from it, so it
 is what lets BoxRouter offer your provider to customers who pay with BoxRouter credits, as well as
 to those who connect their own account with you. The least it takes is the quantities each sandbox
 used (`source: usage`, no prices); see [Cost](https://github.com/boxrouter/sandbox-provider-spec/blob/main/docs/implement.md#cost).
-It also requires prepared images on every Linux class ([Custom images](#custom-images)).
-`checks.yml` checks that a stated static discovery offers both (`scripts/check_discovery.py`).
+`checks.yml` also checks that a stated static discovery offers cost.
 
 1. Copy `providers/example/` to `providers/<provider>/`. It is the working template, with its own
    README that shows how to run it. Rename the package and the provider id in `pyproject.toml`
@@ -74,12 +64,12 @@ A folder name, `provider_id` and entry-point name match `^[a-z0-9-]{2,32}$`, the
 
 ## Add a native endpoint
 
-A provider that already runs its own SPS server, with `cost` and prepared images, registers it with a folder that has no
+A provider that already runs its own SPS server, with `cost`, registers it with a folder that has no
 package:
 
 ```text
 providers/<provider>/
-├── endpoint.yaml    # provider_id, name, spec_version: "1.2", base_url
+├── endpoint.yaml    # provider_id, name, spec_version: "1.1", base_url
 ├── OWNERS
 └── brand/           # optional
 ```

@@ -4,8 +4,6 @@ import subprocess
 import sys
 from collections.abc import Callable
 
-import pytest
-
 from conftest import SCRIPT, Outcome, Repo
 
 PYPROJECT = "providers/acme/pyproject.toml"
@@ -169,7 +167,7 @@ def test_manifest_with_missing_field_and_shared_suffix_fails(repo: Repo) -> None
         bump_version(r)
         r.write(
             MANIFEST,
-            "provider_id: acme\nname: Acme\nspec_version: '1.2'\n"
+            "provider_id: acme\nname: Acme\nspec_version: '1.1'\n"
             "api_domains: [api.acme.test, .s3.amazonaws.com]\n",
         )
 
@@ -213,7 +211,7 @@ def test_print_codeowners_follows_the_owners_files(repo: Repo) -> None:
 
 ENDPOINT = "providers/pingo/endpoint.yaml"
 ENDPOINT_TEXT = (
-    "provider_id: pingo\nname: Pingo\nspec_version: '1.2'\nbase_url: https://api.pingo.test/box\n"
+    "provider_id: pingo\nname: Pingo\nspec_version: '1.1'\nbase_url: https://api.pingo.test/box\n"
 )
 TWO_OWNERS = "* @boxrouter/maintainers\n/providers/acme/ @acme-dev\n/providers/pingo/ @pingo-dev\n"
 
@@ -273,8 +271,7 @@ def test_endpoint_field_problems_fail(repo: Repo) -> None:
         "pingo: endpoint.yaml has an unknown field x\n"
         "pingo: endpoint.yaml provider_id is 'other'\n"
         "pingo: endpoint.yaml name is empty\n"
-        "pingo: endpoint.yaml spec_version must be '1.2', found 1.0 "
-        "(Provider API 1.2 requires cost and prepared images)\n",
+        "pingo: endpoint.yaml spec_version must be '1.1', found 1.0 (Provider API 1.1 requires cost)\n",
     )
 
 
@@ -396,19 +393,16 @@ def test_without_a_pr_author_nothing_is_refused_for_ownership(repo: Repo) -> Non
     assert owned_check(repo, None, change_acme).code == 0
 
 
-@pytest.mark.parametrize("stated", ["1.0", "1.1"])
-def test_a_manifest_below_1_2_fails_because_1_2_requires_cost_and_prepared_images(
-    repo: Repo, stated: str
-) -> None:
+def test_a_manifest_that_states_1_0_fails_because_1_1_requires_cost(repo: Repo) -> None:
     def change(r: Repo) -> None:
         bump_version(r)
-        r.edit(MANIFEST, 'spec_version: "1.2"', f'spec_version: "{stated}"')
+        r.edit(MANIFEST, 'spec_version: "1.1"', 'spec_version: "1.0"')
 
     outcome = repo.check(change)
     assert (outcome.code, outcome.stderr) == (
         1,
-        f"acme: sps-provider.yaml spec_version must be '1.2', found '{stated}' "
-        "(Provider API 1.2 requires cost and prepared images)\n",
+        "acme: sps-provider.yaml spec_version must be '1.1', found '1.0' "
+        "(Provider API 1.1 requires cost)\n",
     )
 
 
@@ -419,7 +413,7 @@ def test_a_folder_boxrouter_publishes_keeps_its_own_spec_version(repo: Repo) -> 
 
     def change(r: Repo) -> None:
         bump_version(r)
-        r.edit(MANIFEST, 'spec_version: "1.2"', 'spec_version: "1.0"')
+        r.edit(MANIFEST, 'spec_version: "1.1"', 'spec_version: "1.0"')
 
     outcome = repo.check(change)  # the export's own check: no --pr-author
     assert (outcome.code, outcome.stdout, outcome.stderr) == (0, OK, "")

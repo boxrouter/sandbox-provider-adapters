@@ -13,11 +13,17 @@ import urllib.parse
 from typing import Any
 
 import pytest
-from conftest import call, call_json
+from conftest import IMAGE, call, call_json
 from websockets.exceptions import InvalidStatus
 from websockets.sync.client import ClientConnection, connect
 
 pytestmark = [pytest.mark.loopback, pytest.mark.integration]
+
+# The tester's default image for prepared images: no python3 and no bash.
+ALPINE = (
+    "docker.io/library/alpine@sha256:"
+    "d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
+)
 
 
 def test_api_key_required(server: Any) -> None:
@@ -351,7 +357,12 @@ def test_image_keeps_files_and_not_the_machines_configuration(server: Any) -> No
     source = made["machine_id"]
     restored = None
     try:
-        _exec(server.port, source, "printf saved >/tmp/marker; mkdir /tmp/dir")
+        # The 1 MiB blob outweighs how Docker rounds an image's size, so the saved files count.
+        _exec(
+            server.port,
+            source,
+            "printf saved >/tmp/marker; mkdir /tmp/dir; head -c 1048576 /dev/urandom >/tmp/blob",
+        )
         status, image = call_json(
             server.port,
             "POST",
@@ -577,3 +588,77 @@ def test_tty_ends_its_program_when_the_connection_closes(server: Any, machine: s
         },
     )
     assert result["out"] == "gone\n"
+
+
+def test_a_built_image_starts_machines_with_the_settings_it_was_built_with(server: Any) -> None:
+    # The base image is already pulled (the `image` fixture), so the build reaches no registry.
+    body = {
+        "pull": IMAGE.replace("python:3.13-slim@", "docker.io/library/python@"),
+        "env": {"PATH": "/usr/local/bin:/usr/bin:/bin", "MODE": "built"},
+        "dir": "/tmp",
+        "user": "65534",
+        "tags": {"suite": "built"},
+    }
+    status, image = call_json(server.port, "POST", "/images", body=body)
+    assert status == 201, image
+    assert image["status"] == "ready" and image["machine_id"] is None
+    assert (image["cpu"], image["memory_mb"]) == (None, None) and image["size_bytes"] > 0
+    machine_id = None
+    try:
+        status, made = call_json(
+            server.port,
+            "POST",
+            "/machines",
+            body={"image_id": image["image_id"], "ttl_seconds": 600},
+        )
+        assert status == 201, made
+        machine_id = made["machine_id"]
+        result = _exec(server.port, machine_id, "id -u; pwd; echo $MODE")
+        assert result["out"].split() == ["65534", "/tmp", "built"]
+        status, usage = call_json(server.port, "GET", f"/images/{image['image_id']}/usage")
+        assert status == 200 and usage["machine_id"] is None
+    finally:
+        if machine_id is not None:
+            call(server.port, "DELETE", f"/machines/{machine_id}")
+        assert call(server.port, "DELETE", f"/images/{image['image_id']}")[0] == 200
+
+
+def test_a_machine_takes_nothing_from_its_image(server: Any) -> None:
+    # Exec, the directory calls and the terminal run Example Cloud's own tools, so they work in an
+    # image without python3 or bash; the programs a caller runs are the image's.
+    status, image = call_json(server.port, "POST", "/images", body={"pull": ALPINE})
+    assert status == 201, image
+    machine_id = None
+    try:
+        status, made = call_json(
+            server.port,
+            "POST",
+            "/machines",
+            body={"image_id": image["image_id"], "memory_mb": 64, "ttl_seconds": 600},
+        )
+        assert status == 201, made
+        machine_id = made["machine_id"]
+        path = f"/machines/{machine_id}/exec"
+        status, result = call_json(
+            server.port, "POST", path, body={"cmd": ["cat", "/etc/os-release"]}
+        )
+        assert status == 200 and result["code"] == 0 and "Alpine Linux" in result["out"], result
+        body = {"cmd": ["sleep", "60"], "timeout_s": 0.5}
+        status, result = call_json(server.port, "POST", path, body=body)
+        assert status == 200 and result["killed"] is True, result
+        status, listed = call_json(server.port, "GET", f"/machines/{machine_id}/fs?op=ls&path=/etc")
+        assert status == 200 and "os-release" in {item["name"] for item in listed["items"]}
+        _, socket = _open_tty(server, machine_id)  # no bash: the login shell is sh
+        with socket:
+            socket.send(b"echo ready-$((40 + 2))\r")
+            _read_until(socket, b"ready-42")
+    finally:
+        if machine_id is not None:
+            call(server.port, "DELETE", f"/machines/{machine_id}")
+        assert call(server.port, "DELETE", f"/images/{image['image_id']}")[0] == 200
+
+
+def test_a_build_names_its_image_by_digest(server: Any) -> None:
+    for pull in (None, "python:3.13-slim", 7):
+        status, _ = call(server.port, "POST", "/images", body={"pull": pull})
+        assert status == 400, pull

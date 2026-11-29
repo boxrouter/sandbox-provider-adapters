@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.4.4
+
+- State SPS `1.1`: prepared images are optional again, and the template still offers them.
+
+## 0.4.3
+
+- Vendor the SPS 0.7.12 wheel (the newest release, replacing 0.7.6; its SHA-256 matches the release's `SHA256SUMS`); `uv.lock` follows. Written by `scripts/refresh_example_spec.py`.
+
+## 0.4.2
+
+- Example Cloud runs any image. Its exec helper, directory calls, terminal wrapper and machine
+  process ran the image's own `python3`, `sh` and `sleep`, so a prepared Alpine image (the tester's
+  default) failed `images.v1.prepare_oci` on `run`. It now copies its own tools (a Python runtime
+  and `sleep`, with their C libraries) from its machine image into the Docker volume
+  `example-cloud-tools-<image id>` and runs them read-only in every machine. Ported from the SPS
+  template.
+- Brought level with the SPS 0.7.6 template: the README's Linux-only note and
+  `memory_totals_untrusted`, and `py.typed`.
+
+## 0.4.1
+
+- Vendor the SPS 0.7.6 wheel (the newest release, replacing 0.5.205; its SHA-256 matches the release's `SHA256SUMS`); `uv.lock` follows. Written by `scripts/refresh_example_spec.py`.
+
+## 0.4.0
+
+- States SPS 1.2 and offers prepared images on its Linux class: `image.prepare`, `image.get`,
+  `image.list` and `image.delete` over Example Cloud's new `POST /images` (an OCI image pulled at
+  the caller's digest, with the caller's environment, directory and user), `custom_images`
+  `{source: oci, prepared: true}` and `limits.image_context_bytes`; a create that names
+  `{"provider_artifact": "<id>"}` starts from it. Ported from the SPS template.
+- A 2 vCPU / 4096 MiB size, so a create at BoxRouter's size-less default is served.
+
 ## 0.3.7
 
 - Wording only: the README, docstrings and package description say "SPS" without a version number. No code change.

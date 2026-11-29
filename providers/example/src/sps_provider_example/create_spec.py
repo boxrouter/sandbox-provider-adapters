@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: BoxRouter, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Translate a `CreateRequest` into an Example Cloud machine spec."""
+"""Translate a 1.0 `CreateRequest` into an Example Cloud machine spec."""
 
 from __future__ import annotations
 
@@ -9,14 +9,24 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from sandbox_provider_spec.v1 import CreateRequest, Size, SnapshotRequest, SpsError
+from sandbox_provider_spec.v1 import (
+    CreateRequest,
+    ImageRequest,
+    Size,
+    SnapshotRequest,
+    SpsError,
+    to_json,
+)
 
 from sps_provider_example.facts import (
     CLASS,
+    CUSTOM_IMAGES,
     DEFAULT_SIZE,
     IMAGE,
     MAX_LIFETIME_S,
+    OUTBOUND,
     REGION,
+    ROOT_WAYS,
     SIZES,
     SNAPSHOTS,
     TAG_BODY,
@@ -48,9 +58,17 @@ def _offers(value: object, wanted: str) -> bool:
 
 
 def check_requirements(requirements: Mapping[str, object]) -> None:
-    """Example Cloud claims two sections: `snapshots`, with the variant of `SNAPSHOTS`, and a
-    `terminal` that cannot be reattached."""
+    """Example Cloud claims three sections: `snapshots`, with the variant of `SNAPSHOTS`, a
+    `terminal` that cannot be reattached, and `custom_images`, with the variant of
+    `CUSTOM_IMAGES` (a prepared image from an OCI source)."""
     for gate, wanted in requirements.items():
+        if gate == "custom_images" and isinstance(wanted, Mapping):
+            for knob, value in wanted.items():
+                if knob not in CUSTOM_IMAGES or not (
+                    value == CUSTOM_IMAGES[knob] or _offers(value, str(CUSTOM_IMAGES[knob]))
+                ):
+                    raise SpsError("unsupported", f"Example Cloud cannot meet custom_images.{knob}")
+            continue
         if gate == "terminal" and isinstance(wanted, Mapping):
             if wanted.get("reattach", False) is not False or set(wanted) - {"reattach"}:
                 raise SpsError("unsupported", "Example Cloud's terminal cannot be reattached")
@@ -68,6 +86,22 @@ def check_requirements(requirements: Mapping[str, object]) -> None:
                 ok = False
             if not ok:
                 raise SpsError("unsupported", f"Example Cloud cannot meet snapshots.{knob}")
+
+
+def image_fingerprint(request: ImageRequest) -> str:
+    """A stable digest of an image request, stored as a tag to detect a replayed key."""
+    raw = json.dumps(to_json(request), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def prepared_image(image: object) -> str | None:
+    """The id of the prepared image that a create names (`{"provider_artifact": "<id>"}`), or
+    None when it names the ready-made image or none."""
+    if image is None or image == IMAGE:
+        return None
+    if isinstance(image, Mapping) and isinstance(image.get("provider_artifact"), str):
+        return str(image["provider_artifact"])
+    raise SpsError("unsupported", "Example Cloud starts from 'base' or from an image it prepared")
 
 
 def snapshot_fingerprint(sandbox_id: str, request: SnapshotRequest) -> str:
@@ -88,17 +122,26 @@ def plan_create(
     if request.at_end == "paused":
         raise SpsError("unsupported", "Example Cloud cannot pause a machine")
     check_requirements(request.requirements)
-    if request.image not in (None, IMAGE):
-        raise SpsError("unsupported", "Example Cloud offers only the 'base' image")
+    image_id = prepared_image(request.image)
     floors: dict[str, Any] = {}
     for key, value in dict(request.resources).items():
-        if value is None or (key == "root" and value == "by_default"):
+        if value is None:
             continue
         if key in ("cpu_min", "memory_min_mib"):
             floors[key] = float(value)
         elif key == "region":
             if value != REGION:
                 raise SpsError("unsupported", f"Example Cloud has no region {value!r}")
+        elif key == "root":
+            # The ask names every way the program may take root; one offered way meets it.
+            wanted = value if isinstance(value, list) else [value]
+            if not any(way in ROOT_WAYS for way in wanted):
+                raise SpsError("unsupported", "Example Cloud runs commands as root by default")
+        elif key == "outbound_traffic":
+            # The ask lists every kind it needs; the class offers `OUTBOUND`.
+            wanted = value if isinstance(value, list) else [value]
+            if any(kind not in OUTBOUND for kind in wanted):
+                raise SpsError("unsupported", "Example Cloud cannot meet that traffic kind")
         else:
             raise SpsError("unsupported", f"Example Cloud cannot meet resources.{key}")
     if snapshot_size is not None:
@@ -131,7 +174,7 @@ def plan_create(
             raise SpsError("unsupported", f"lifetime is capped at {MAX_LIFETIME_S}s")
     tags = {TAG_IDEM: "", TAG_BODY: ""}  # filled in by create()
     tags.update({f"{TAG_LABEL}{k}": v for k, v in request.labels.items() if "/" not in k})
-    spec = {
+    spec: dict[str, Any] = {
         "cpu": size.cpu,
         "memory_mb": size.memory_mib,
         "ttl_seconds": lifetime,
@@ -140,8 +183,12 @@ def plan_create(
     }
     if request.snapshot is not None:
         spec["image_id"] = request.snapshot
+    if image_id is not None:
+        # A prepared image fits a machine of any size, so the machine takes the size chosen above.
+        spec["image_id"] = image_id
     meta = {
         "labels": dict(request.labels),
         "size": {"cpu": size.cpu, "memory_mib": size.memory_mib},
+        "image": image_id or IMAGE,
     }
     return spec, meta
