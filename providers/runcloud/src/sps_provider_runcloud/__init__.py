@@ -979,10 +979,13 @@ class RuncloudProvider(Provider):
         """The registration of the image a create names, or None for the ready-made image."""
         if image is None or image == IMAGE:
             return None
+        # `{"provider_artifact": "<id>"}`, and optionally `"provider"`, which must name this one:
+        # an artifact fits only the provider it names.
         if not (
             isinstance(image, Mapping)
-            and set(image) == {"provider_artifact"}
-            and isinstance(image["provider_artifact"], str)
+            and isinstance(image.get("provider_artifact"), str)
+            and set(image) <= {"provider_artifact", "provider"}
+            and image.get("provider", self.provider_id) == self.provider_id
         ):
             raise SpsError(
                 "unsupported", f"run.cloud starts from {IMAGE!r} or from an image it prepared"

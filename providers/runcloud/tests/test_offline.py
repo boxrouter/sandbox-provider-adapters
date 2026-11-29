@@ -553,9 +553,17 @@ def test_prepared_image_lifecycle(cloud: FakeRunCloud, tmp_path: Path) -> None:
         assert [i.id for i in listed.images] == [image.id]
         assert len((await p.image_list()).images) == 2
 
+        with pytest.raises(SpsError) as error:
+            await p.create(
+                CreateRequest(image={"provider_artifact": image.id, "provider": "other"}),
+                idempotency_key="key-other-provider",
+            )
+        assert error.value.code == "unsupported"
         box = await p.create(
             CreateRequest(
-                image={"provider_artifact": image.id}, env={"X": "caller"}, labels={"l": "1"}
+                image={"provider_artifact": image.id, "provider": "runcloud"},
+                env={"X": "caller"},
+                labels={"l": "1"},
             ),
             idempotency_key="key-from-image",
         )
