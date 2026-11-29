@@ -5,8 +5,8 @@
 1. **Apply.** Send the form at <https://boxrouter.ai/providers>. Say whether you or we build the adapter, and give the work email of the person who saves your test account. We reply by email.
 2. **Build the adapter.** If your API is public, we can write the adapter for you. Otherwise you write it, either as an adapter in this repository or as your own API that speaks SPS, and run the tester until it passes.
 3. **Register.** A pull request to this repository adds `providers/<provider_id>/`: your adapter (or, for your own API, its base URL) and your brand files. You open it, or we do when we wrote the adapter. BoxRouter reviews the code and its safety, then merges it.
-4. **Save the test account.** After the merge, we add the work email from your application as a contact. Sign in with that email at <https://boxrouter.ai/providers/test-account> and save your test account's credentials there. They never go in the form, a pull request, or an email.
-5. **Go live.** BoxRouter runs the tester against your test account. When the required operations pass, you go live automatically for customers who connect their own account with you and pay you directly.
+4. **Save the test account.** An automatic release carries your registration to BoxRouter's service. BoxRouter sets up test access and network access for your API. Then it adds your application's work email as a contact and tells you when you can sign in. Sign in with that email at <https://boxrouter.ai/providers/test-account> and save your test account's credentials there. They never go in the form, a pull request, or an email.
+5. **Go live.** After you save the test account, going live is automatic. The tester runs against it every 30 minutes. When the required operations pass, local acceptance runs and BoxRouter creates a price version from the prices your discovery reports. Then it turns your provider on for customers who connect their own account with you and pay you directly.
 
 The [implement guide](https://boxrouter.ai/docs/providers/implement) takes a provider to a passing tester run; the rest of this page is step 3 in detail.
 
@@ -75,7 +75,7 @@ An owning provider's update must:
 
 1. Change only that provider's folder, raise its `version`, and add a line to its `CHANGELOG.md`.
 2. Pass `checks.yml` and the provider's offline tests.
-3. Pass `live.yml` on the final pull-request head SHA. It runs with the test account from step 4 of [How a provider goes live](#how-a-provider-goes-live).
+3. Pass `live.yml` on the final pull-request head SHA. It runs with the test account from step 4 of [How a provider goes live](#how-a-provider-goes-live), after a maintainer adds the `live-test` label. This applies to an update by a provider that is already registered. A new provider has no test account or live role before its registration merges, so its first live run happens after the merge.
 4. Complete the agent review, then receive a maintainer merge.
 
 ## Licence Of Your Contribution
