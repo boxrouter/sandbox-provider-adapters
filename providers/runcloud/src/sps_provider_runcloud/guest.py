@@ -6,7 +6,8 @@ run.cloud's exec call holds one HTTP request open for the whole command and retu
 JSON text. That cannot carry a command longer than the edge allows, output that is not UTF-8, or a
 background process. So the adapter never execs the caller's argv directly. It execs a supervisor
 instead, which starts the argv as a detached process in its own session, writes its output and
-exit status to files under `/tmp/.sps/`, and answers with a small JSON document. Later execs of the
+exit status to files under `/tmp/.sps/` (the argv writes to pipes, which the supervisor copies
+into the files), and answers with a small JSON document. Later execs of the
 supervisor in `poll` mode wait for new output or the exit, and return bytes from given offsets as
 base64. The files stay until the sandbox ends (`run` removes its own).
 
@@ -154,7 +155,21 @@ def drop_to(ident):
         os.setuid(uid)
     return drop
 
+# Copy one pipe into its file until the pipe ends.
+def pump(src, dst):
+    while True:
+        try:
+            data = os.read(src, 65536)
+        except InterruptedError:
+            continue
+        if not data:
+            break
+        while data:
+            data = data[os.write(dst, data):]
+    os.close(src)
+
 def supervise(d, spec, ready):
+    import threading
     devnull = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(devnull, fd)
@@ -163,16 +178,21 @@ def supervise(d, spec, ready):
     err = os.open(d + "/err", flags, 0o600)
     env = dict(os.environ)
     env.update(spec["env"])
+    # The child writes to pipes, as under a container runtime, and they are copied into the files:
+    # a command that opens /dev/stderr again (with O_TRUNC) must not cut what was written before.
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
     try:
         ident = identity(spec.get("user"))
         if ident is not None:
-            # The child must be able to open its output again (/dev/stderr, tee /dev/stdout).
-            os.fchown(out, ident[0], ident[1])
-            os.fchown(err, ident[0], ident[1])
+            # The image's user must be able to open its own output again.
+            if os.getuid() == 0:
+                for fd in (out_w, err_w):
+                    os.fchown(fd, ident[0], ident[1])
             if "HOME" not in spec["env"]:
                 env["HOME"] = ident[3]
         child = subprocess.Popen(
-            spec["argv"], cwd=spec["cwd"], env=env, stdin=devnull, stdout=out, stderr=err,
+            spec["argv"], cwd=spec["cwd"], env=env, stdin=devnull, stdout=out_w, stderr=err_w,
             start_new_session=True, close_fds=True, preexec_fn=drop_to(ident),
         )
     except (OSError, LookupError, subprocess.SubprocessError) as error:
@@ -182,6 +202,11 @@ def supervise(d, spec, ready):
         write_exit(d, {"code": code, "timed_out": False})
         os.write(ready, b"x")
         return
+    os.close(out_w)
+    os.close(err_w)
+    pumps = [threading.Thread(target=pump, args=pair) for pair in ((out_r, out), (err_r, err))]
+    for t in pumps:
+        t.start()
     os.write(ready, b"x")
     os.close(ready)
     timed_out = False
@@ -191,7 +216,14 @@ def supervise(d, spec, ready):
         timed_out = True
         end_session(child.pid)
         code = child.wait()
+    # Output still in the pipes goes in first. A process the command left behind may keep a pipe
+    # open; its later output still reaches the file, but the exit does not wait for it.
+    deadline = time.monotonic() + 0.25
+    for t in pumps:
+        t.join(max(deadline - time.monotonic(), 0))
     write_exit(d, {"code": 128 - code if code < 0 else code, "timed_out": timed_out})
+    for t in pumps:
+        t.join()
 
 def finish(d, result, oo, eo, ocap, ecap, remove):
     read_all = (

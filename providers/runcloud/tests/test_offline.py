@@ -786,6 +786,21 @@ def test_run_without_python3_execs_directly(cloud: FakeRunCloud, tmp_path: Path)
     go(main())
 
 
+def test_reopening_dev_stderr_cuts_no_output(cloud: FakeRunCloud) -> None:
+    async def main() -> None:
+        p, sandbox_id = await _created(cloud)
+        script = "echo a; echo b >/dev/stderr; echo c | tee /dev/stderr"
+        res = await p.run(sandbox_id, RunRequest(argv=["sh", "-c", script]))
+        assert (res.stdout, res.stderr) == ("a\nc\n", "b\nc\n")
+        # On Linux /dev/stderr opens the file again with O_TRUNC; the child must hold pipes.
+        res = await p.run(
+            sandbox_id, RunRequest(argv=["sh", "-c", "test -p /dev/stdout && echo pipe"])
+        )
+        assert res.stdout == "pipe\n"
+
+    go(main())
+
+
 def test_the_agent_supervisor_goes_first_and_python_is_the_fallback(
     cloud: FakeRunCloud, tmp_path: Path
 ) -> None:

@@ -2,7 +2,7 @@
 
 ## 0.2.0
 
-- Prepared images (`image.prepare`, `image.get`, `image.list`, `image.delete`) from a public OCI image at a digest, over run.cloud image registrations. The adapter still states Provider API 1.1, the newest minor of SPS 0.7.12, which it vendors. A sandbox from one runs commands with the image's environment, working directory and user (with its supplementary groups, `HOME` from `/etc/passwd` when none is named, and output files the user can open again).
+- Prepared images (`image.prepare`, `image.get`, `image.list`, `image.delete`) from a public OCI image at a digest, over run.cloud image registrations. The adapter still states Provider API 1.1, the newest minor of SPS 0.7.12, which it vendors. A sandbox from one runs commands with the image's environment, working directory and user (with its supplementary groups, `HOME` from `/etc/passwd` when none is named, and output pipes that the user can open again, as under a container runtime).
 - `run` and the process operations use the run.cloud guest agent's supervisor, so they work on any image; a sandbox with an older guest agent uses `python3`, and with neither, `run` execs the argv directly and refuses a timeout over 90 seconds.
 - The adapter's own tags start with `~sps.`, which no label can, so every label is accepted.
 - `create` from a failed image is `conflict`, and a retry of a create after its image is deleted answers with the first sandbox. `image.delete` of an id the adapter did not make is `not_found`; a repeat of its own delete succeeds. An image state run.cloud adds later is `preparing`.
