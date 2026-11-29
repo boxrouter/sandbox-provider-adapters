@@ -4,15 +4,21 @@
 
 run.cloud's exec call holds one HTTP request open for the whole command and returns its output as
 JSON text. That cannot carry a command longer than the edge allows, output that is not UTF-8, or a
-background process. So the adapter never execs the caller's argv directly. It execs `python3 -c
-SUPERVISOR` instead, which starts the argv as a detached process in its own session, writes its
-output and exit status to files under `/tmp/.sps/`, and answers with a small JSON document. Later
-execs of the same script in `poll` mode wait for new output or the exit, and return bytes from
-given offsets as base64. The files stay until the sandbox ends (`run` removes its own).
+background process. So the adapter never execs the caller's argv directly. It execs a supervisor
+instead, which starts the argv as a detached process in its own session, writes its output and
+exit status to files under `/tmp/.sps/`, and answers with a small JSON document. Later execs of the
+supervisor in `poll` mode wait for new output or the exit, and return bytes from given offsets as
+base64. The files stay until the sandbox ends (`run` removes its own).
+
+There are two supervisors with one interface. The run.cloud guest agent, which is in every
+sandbox, is one (`AGENT_SUPERVISOR`, a name for the agent's own binary). It needs nothing in the
+image. A sandbox whose guest agent is older than that has no such file, and the adapter then
+uses `SUPERVISOR` below with the image's `python3`.
 
 `start` argv: start <dir> <spec JSON> <wait seconds> <max bytes per stream>; the spec holds the
               argv, cwd, env, timeout, the user to run as (None: root), the read caps and
-              whether to remove a finished record
+              whether to remove a finished record. With a user and no HOME in the env, HOME
+              is the user's home from /etc/passwd
 `poll`  argv: poll <dir> <wait seconds> <out offset> <err offset> <out cap> <err cap>
               <max bytes per stream> <remove when read: 0 or 1>
 
@@ -22,6 +28,7 @@ The script prints one JSON object on stdout: `{"error": "cwd" | "exists" | "gone
 """
 
 ROOT = "/tmp/.sps"
+AGENT_SUPERVISOR = "/run/runcloud/runcloud-supervise"
 
 SUPERVISOR = r"""
 import base64, json, os, signal, subprocess, sys, time
@@ -108,28 +115,41 @@ def write_exit(d, doc):
         json.dump(doc, f)
     os.rename(d + "/exit.tmp", d + "/exit")
 
-# The function that makes the child the image's user (user, uid, user:group or uid:gid), or
-# None to stay root. A uid with no entry in /etc/passwd gets gid 0.
-def drop_to(user):
+# The image's user (user, uid, user:group or uid:gid) as (uid, gid, groups, home), or None to
+# stay root. A uid with no entry in /etc/passwd gets gid 0 and the home /. With no group named,
+# the user keeps its supplementary groups from /etc/group, as at a login.
+def identity(user):
     if not user:
         return None
     import grp, pwd
     name, _, group = user.partition(":")
     try:
         entry = pwd.getpwuid(int(name)) if name.isdigit() else pwd.getpwnam(name)
-        uid, gid = entry.pw_uid, entry.pw_gid
+        uid, gid, home, login = entry.pw_uid, entry.pw_gid, entry.pw_dir or "/", entry.pw_name
     except KeyError:
         if not name.isdigit():
             raise LookupError("no such user: %s" % name)
-        uid, gid = int(name), 0
+        uid, gid, home, login = int(name), 0, "/", None
     if group:
         try:
             gid = int(group) if group.isdigit() else grp.getgrnam(group).gr_gid
         except KeyError:
             raise LookupError("no such group: %s" % group)
+        groups = [gid]
+    elif login:
+        groups = os.getgrouplist(login, gid)
+    else:
+        groups = [gid]
+    return uid, gid, groups, home
+
+# The function that makes the child the user of identity(), or None to stay root.
+def drop_to(ident):
+    if ident is None:
+        return None
+    uid, gid, groups, _ = ident
     def drop():
         if os.getuid() == 0:
-            os.setgroups([])
+            os.setgroups(groups)
         os.setgid(gid)
         os.setuid(uid)
     return drop
@@ -144,9 +164,16 @@ def supervise(d, spec, ready):
     env = dict(os.environ)
     env.update(spec["env"])
     try:
+        ident = identity(spec.get("user"))
+        if ident is not None:
+            # The child must be able to open its output again (/dev/stderr, tee /dev/stdout).
+            os.fchown(out, ident[0], ident[1])
+            os.fchown(err, ident[0], ident[1])
+            if "HOME" not in spec["env"]:
+                env["HOME"] = ident[3]
         child = subprocess.Popen(
             spec["argv"], cwd=spec["cwd"], env=env, stdin=devnull, stdout=out, stderr=err,
-            start_new_session=True, close_fds=True, preexec_fn=drop_to(spec.get("user")),
+            start_new_session=True, close_fds=True, preexec_fn=drop_to(ident),
         )
     except (OSError, LookupError, subprocess.SubprocessError) as error:
         reason = getattr(error, "strerror", None) or str(error)

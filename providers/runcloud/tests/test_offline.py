@@ -36,8 +36,9 @@ from sandbox_provider_spec.v1 import (
     to_json,
 )
 
+import sps_provider_runcloud
 from sps_provider_runcloud import RuncloudProvider
-from sps_provider_runcloud.guest import ROOT
+from sps_provider_runcloud.guest import AGENT_SUPERVISOR, ROOT, SUPERVISOR
 
 TOKEN = "rc_test_token"
 
@@ -60,6 +61,9 @@ class FakeRunCloud:
         self.costs: dict[str, dict[str, Any]] | None = None  # None: a deployment without /cost
         self.images: dict[str, dict[str, Any]] = {}  # registration id -> row
         self.no_python: set[str] = set()  # images whose sandboxes have no python3
+        self.old_agent = False  # a guest agent without its supervisor
+        self.tombstones: dict[str, dict[str, Any]] = {}  # deleted registrations
+        self.supervisors: list[str] = []  # the program of each exec
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.headers.get("authorization") != f"Bearer {TOKEN}":
@@ -128,7 +132,8 @@ class FakeRunCloud:
 
     def _images(self, request: httpx.Request, rest: list[str]) -> httpx.Response:
         for row in self.images.values():  # every build finishes before the next call
-            row["state"] = "ready"
+            if row["state"] == "building":
+                row["state"] = "ready"
         if not rest:
             if request.method == "GET":
                 return httpx.Response(200, json={"items": list(self.images.values())})
@@ -153,9 +158,12 @@ class FakeRunCloud:
             return httpx.Response(202, json=row)
         row = self.images.get(rest[0])
         if row is None:
+            gone = self.tombstones.get(rest[0])
+            if request.method == "DELETE" and gone is not None:
+                return httpx.Response(410, json={**gone, "state": "deleted"})
             return httpx.Response(404, json={"error": "Not found"})
         if request.method == "DELETE":
-            del self.images[rest[0]]
+            self.tombstones[rest[0]] = self.images.pop(rest[0])
             return httpx.Response(204)
         return httpx.Response(200, json=row)
 
@@ -177,6 +185,12 @@ class FakeRunCloud:
 
     def _exec(self, body: dict[str, Any], box: dict[str, Any]) -> httpx.Response:
         argv = [a.replace(ROOT, str(self.root)) for a in body["cmd"]]
+        self.supervisors.append(argv[0])
+        if argv[0] == AGENT_SUPERVISOR:
+            if self.old_agent:
+                stderr = f"guestagent: fork/exec {AGENT_SUPERVISOR}: no such file or directory\n"
+                return httpx.Response(200, json={"exit_code": 127, "stdout": "", "stderr": stderr})
+            argv = [sys.executable, "-c", SUPERVISOR, *argv[1:]]  # the same interface
         if argv[0] == "python3":
             if box["image"] in self.no_python:
                 stderr = 'guestagent: exec: "python3": executable file not found in $PATH\n'
@@ -588,7 +602,86 @@ def test_prepared_image_lifecycle(cloud: FakeRunCloud, tmp_path: Path) -> None:
                 CreateRequest(image={"provider_artifact": image.id}), idempotency_key="key-gone"
             )
         assert error.value.code == "not_found"
-        assert (await p.image_delete(image.id)).state == "deleted"
+        assert (await p.image_delete(image.id)).state == "deleted"  # a repeat is a success
+
+        # A retry of a create after its image is deleted answers with the first sandbox.
+        again = await p.create(
+            CreateRequest(
+                image={"provider_artifact": image.id, "provider": "runcloud"},
+                env={"X": "caller"},
+                labels={"l": "1"},
+            ),
+            idempotency_key="key-from-image",
+        )
+        assert again.id == box.id
+
+    go(main())
+
+
+def test_image_delete_knows_only_the_adapters_images(cloud: FakeRunCloud, tmp_path: Path) -> None:
+    async def main() -> None:
+        p = provider(cloud)
+        with pytest.raises(SpsError) as error:
+            await p.image_delete(str(uuid.uuid4()))
+        assert error.value.code == "not_found"
+        # A registration the adapter did not make: get hides it, and delete leaves it.
+        other = {
+            "id": str(uuid.uuid4()),
+            "name": "cli",
+            "ref": "r",
+            "state": "ready",
+            "metadata": None,
+            "createdAt": "2026-11-22T10:00:00+00:00",
+        }
+        cloud.images[other["id"]] = other
+        with pytest.raises(SpsError) as error:
+            await p.image_delete(other["id"])
+        assert error.value.code == "not_found" and other["id"] in cloud.images
+        cloud.tombstones[other["id"]] = cloud.images.pop(other["id"])
+        with pytest.raises(SpsError) as error:
+            await p.image_delete(other["id"])
+        assert error.value.code == "not_found"
+
+    go(main())
+
+
+def test_image_states(cloud: FakeRunCloud, tmp_path: Path) -> None:
+    async def main() -> None:
+        p = provider(cloud)
+        image = await p.image_prepare(_image(tmp_path), idempotency_key="states")
+        row = cloud.images[image.id]
+        for state, want in (("copying", "preparing"), ("failed", "failed"), ("ready", "ready")):
+            row["state"] = state
+            got = (await p.image_get(image.id)).state
+            assert got == want, (state, got)
+        row["state"] = "failed"
+        with pytest.raises(SpsError) as error:
+            await p.create(
+                CreateRequest(image={"provider_artifact": image.id}), idempotency_key="f"
+            )
+        assert error.value.code == "conflict"
+
+    go(main())
+
+
+def test_labels_like_the_adapters_tags_are_labels(cloud: FakeRunCloud) -> None:
+    async def main() -> None:
+        p, sandbox_id = await _created(cloud, labels={"_sps.user": "x", "a/b-c.d": "1"})
+        assert (await p.get(sandbox_id)).labels == {"_sps.user": "x", "a/b-c.d": "1"}
+        assert all(not key.startswith("~") for key in cloud.creates[-1]["tags"])
+
+    go(main())
+
+
+def test_the_sandbox_cache_is_bounded(cloud: FakeRunCloud, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sps_provider_runcloud, "MAX_REMEMBERED", 3)
+
+    async def main() -> None:
+        p = provider(cloud)
+        for _ in range(5):
+            box = await p.create(CreateRequest(), idempotency_key=uuid.uuid4().hex)
+            await p.run(box.id, RunRequest(argv=["true"]))
+        assert len(p._boxes) == 3
 
     go(main())
 
@@ -633,7 +726,8 @@ def test_commands_run_as_the_image_user(cloud: FakeRunCloud, tmp_path: Path) -> 
         box = await p.create(
             CreateRequest(image={"provider_artifact": image.id}), idempotency_key="key-as-user"
         )
-        assert cloud.creates[-1]["tags"]["_sps.user"] == me
+        assert cloud.creates[-1]["tags"]["~sps.user"] == me
+        assert cloud.creates[-1]["tags"]["~sps.home"] == str(tmp_path)
         assert cloud.creates[-1]["env"]["HOME"] == str(tmp_path)
         res = await p.run(box.id, RunRequest(argv=["sh", "-c", "id -u; id -g; echo $HOME"]))
         assert res.stdout == f"{os.getuid()}\n{os.getgid()}\n{tmp_path}\n"
@@ -653,7 +747,12 @@ def test_commands_run_as_the_image_user(cloud: FakeRunCloud, tmp_path: Path) -> 
         res = await p.run(box.id, RunRequest(argv=["true"]))
         assert res.exit_code == 126 and "no such user" in res.stderr
 
+        # The guest agent's supervisor needs no python3 in the image.
         cloud.no_python.add(f"docker.io/library/debian@{DIGEST}")
+        res = await provider(cloud).run(box.id, RunRequest(argv=["true"]))
+        assert res.exit_code == 126 and cloud.supervisors[-1] == AGENT_SUPERVISOR
+        # An older guest agent and no python3: a non-root user cannot be run.
+        cloud.old_agent = True
         with pytest.raises(SpsError) as error:
             await provider(cloud).run(box.id, RunRequest(argv=["true"]))
         assert error.value.code == "unsupported"
@@ -666,6 +765,7 @@ def test_run_without_python3_execs_directly(cloud: FakeRunCloud, tmp_path: Path)
         p = provider(cloud)
         image = await p.image_prepare(_image(tmp_path), idempotency_key="nopy")
         cloud.no_python.add(f"docker.io/library/alpine@{DIGEST}")
+        cloud.old_agent = True
         box = await p.create(
             CreateRequest(image={"provider_artifact": image.id}), idempotency_key="key-nopy"
         )
@@ -674,5 +774,31 @@ def test_run_without_python3_execs_directly(cloud: FakeRunCloud, tmp_path: Path)
         with pytest.raises(SpsError) as error:
             await p.process_start(box.id, ProcessStartRequest(argv=["sleep", "1"]))
         assert error.value.code == "unsupported"
+        # Over the direct limit, nothing runs: the refusal comes first.
+        runs = len(cloud.supervisors)
+        with pytest.raises(SpsError) as error:
+            await p.run(
+                box.id, RunRequest(argv=["touch", str(tmp_path / "ran")], timeout_ms=91_000)
+            )
+        assert error.value.code == "unsupported"
+        assert len(cloud.supervisors) == runs and not (tmp_path / "ran").exists()
+
+    go(main())
+
+
+def test_the_agent_supervisor_goes_first_and_python_is_the_fallback(
+    cloud: FakeRunCloud, tmp_path: Path
+) -> None:
+    async def main() -> None:
+        p, sandbox_id = await _created(cloud)
+        res = await p.run(sandbox_id, RunRequest(argv=["sh", "-c", "echo ok"]))
+        assert res.stdout == "ok\n" and cloud.supervisors == [AGENT_SUPERVISOR]
+        cloud.old_agent = True
+        p, sandbox_id = await _created(cloud)
+        cloud.supervisors.clear()
+        for _ in range(2):
+            res = await p.run(sandbox_id, RunRequest(argv=["sh", "-c", "echo ok"]))
+            assert res.stdout == "ok\n"
+        assert cloud.supervisors == [AGENT_SUPERVISOR, "python3", "python3"]  # remembered
 
     go(main())

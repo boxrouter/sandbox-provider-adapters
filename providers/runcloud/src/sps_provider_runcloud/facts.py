@@ -107,7 +107,7 @@ def build_discovery(provider_id: str, provider_name: str) -> Discovery:
         gates={"custom_images": [CUSTOM_IMAGES]},
     )
     return Discovery(
-        spec_version="1.2",
+        spec_version="1.1",
         provider=ProviderInfo(provider_id, provider_name, "https://docs.run.cloud"),
         limits=LIMITS,
         classes=(klass,),
