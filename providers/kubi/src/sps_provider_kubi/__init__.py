@@ -458,9 +458,28 @@ class KubiProvider(Provider):
         try:
             screen = await self._read_made(screen_id)
         except SpsError as error:
-            if not (replayed and error.code == "not_found"):
+            if error.code != "not_found":
                 raise
-            # A replay after the sandbox was destroyed: Kubi reads a deleted screen as 404.
+            if not replayed:
+                # Kubi accepted this create, so a 404 now cannot mean nothing happened.
+                raise SpsError(
+                    "unavailable", "Kubi's new screen could not be read", outcome="unknown"
+                ) from None
+            # A replay after the sandbox was destroyed: Kubi reads a deleted screen as 404, and
+            # its spend record keeps the name, so a different body is still a conflict.
+            try:
+                spend = await self._json("GET", f"/screens/{screen_id}/spend")
+            except SpsError as read:
+                raise SpsError(
+                    "unavailable",
+                    "Kubi's ended screen could not be read",
+                    outcome="unknown",
+                    retry_after_seconds=read.retry_after_seconds,
+                ) from None
+            if spend.get("name") != body["name"]:
+                raise SpsError(
+                    "conflict", "Idempotency-Key was used with a different body"
+                ) from None
             return Sandbox(
                 id=screen_id,
                 sandbox_class=CLASS,
@@ -469,7 +488,7 @@ class KubiProvider(Provider):
                 region=REGION,
                 image=IMAGE,
                 labels=dict(request.labels),
-                created_at=datetime.now(UTC),
+                created_at=_stamp(op.get("created_at")) or datetime.now(UTC),
                 ends_at=None,
                 at_end=None,
             )
@@ -1134,10 +1153,13 @@ class KubiProvider(Provider):
             )
         except SpsError as error:
             # Kubi refuses a write onto a directory, changing nothing, but not with its own code.
-            if (
-                error.code in _PROVIDER_FAULT
-                and (await self._sh(sandbox_id, ["test", "-d", path])).exit_code == 0
-            ):
+            if error.code not in _PROVIDER_FAULT:
+                raise
+            try:
+                is_dir = (await self._sh(sandbox_id, ["test", "-d", path])).exit_code == 0
+            except SpsError:
+                raise error from None  # the probe failed: the write's own outcome stands
+            if is_dir:
                 raise SpsError("invalid_request", f"{path} is a directory") from None
             raise
         body = resp.json()

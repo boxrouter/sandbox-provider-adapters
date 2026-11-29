@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import json
 import subprocess
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -620,14 +621,58 @@ def test_output_dropped_on_a_later_page_is_lost() -> None:
     assert (err.value.code, err.value.outcome) == ("provider_error", "unknown")
 
 
-def test_a_replay_after_destroy_returns_the_ended_sandbox() -> None:
+def _gone_replay(replayed: bool, spend_name: str | None = None):
+    sent: dict[str, str] = {}
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
-            body = {"id": "op_1", "screen_id": SCREEN["id"]}
-            return httpx.Response(202, json=body, headers={"Idempotent-Replayed": "true"})
+            sent["name"] = json.loads(request.content)["name"]
+            body = {"id": "op_1", "screen_id": SCREEN["id"], "created_at": "2026-11-29T10:00:00Z"}
+            headers = {"Idempotent-Replayed": "true"} if replayed else {}
+            return httpx.Response(202, json=body, headers=headers)
+        if request.url.path.endswith("/spend"):
+            return httpx.Response(
+                200, json={"screen_id": SCREEN["id"], "name": spend_name or sent["name"]}
+            )
         return httpx.Response(404, json={"error": {"code": "SCREEN_NOT_FOUND", "message": "gone"}})
 
+    return handler
+
+
+def test_a_replay_after_destroy_returns_the_ended_sandbox() -> None:
     box = asyncio.run(
-        provider(handler).create(CreateRequest(labels={"a": "b"}), idempotency_key="k")
+        provider(_gone_replay(True)).create(CreateRequest(labels={"a": "b"}), idempotency_key="k")
     )
     assert (box.id, box.state, dict(box.labels)) == (SCREEN["id"], "destroyed", {"a": "b"})
+    assert box.created_at == datetime(2026, 11, 29, 10, tzinfo=UTC)
+
+
+def test_a_replay_after_destroy_with_another_body_is_a_conflict() -> None:
+    with pytest.raises(SpsError) as err:
+        asyncio.run(
+            provider(_gone_replay(True, spend_name="sps-other")).create(
+                CreateRequest(), idempotency_key="k"
+            )
+        )
+    assert err.value.code == "conflict"
+
+
+def test_a_first_create_that_reads_404_is_unknown() -> None:
+    with pytest.raises(SpsError) as err:
+        asyncio.run(provider(_gone_replay(False)).create(CreateRequest(), idempotency_key="k"))
+    assert (err.value.code, err.value.outcome) == ("unavailable", "unknown")
+
+
+def test_a_failed_directory_probe_keeps_the_writes_own_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            return httpx.Response(
+                503, json={"error": {"code": "SCREEN_UNAVAILABLE", "outcome": "unknown"}}
+            )
+        if request.url.path.endswith("/exec"):
+            return httpx.Response(429, json={"error": {"code": "RATE_LIMITED", "retry_after": 5}})
+        return httpx.Response(200, json={**SCREEN, "name": "sps-x"})
+
+    with pytest.raises(SpsError) as err:
+        asyncio.run(provider(handler).files_write(SCREEN["id"], "/tmp/f", _bytes(b"x"), size=1))
+    assert (err.value.code, err.value.outcome) == ("unavailable", "unknown")
