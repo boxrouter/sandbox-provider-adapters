@@ -457,7 +457,24 @@ class KubiProvider(Provider):
         screen_id = op.get("screen_id") if isinstance(op, dict) else None
         if not isinstance(screen_id, str) or not isinstance(op.get("id"), str):
             raise SpsError("provider_error", "Kubi's create named no screen", outcome="unknown")
-        screen = await self._read_made(screen_id)
+        try:
+            screen = await self._read_made(screen_id)
+        except SpsError as error:
+            if not (replayed and error.code == "not_found"):
+                raise
+            # A replay after the sandbox was destroyed: Kubi reads a deleted screen as 404.
+            return Sandbox(
+                id=screen_id,
+                sandbox_class=CLASS,
+                state="destroyed",
+                size=SIZE,
+                region=REGION,
+                image=IMAGE,
+                labels=dict(request.labels),
+                created_at=datetime.now(UTC),
+                ends_at=None,
+                at_end=None,
+            )
         if screen.get("name") != body["name"]:
             raise SpsError("conflict", "Idempotency-Key was used with a different body")
         try:
@@ -466,20 +483,24 @@ class KubiProvider(Provider):
             # Ours (the name matched) and refused, not merely slow: delete it rather than leave it running,
             # perhaps with no end time. Never on a replay, a rate limit or an unknown outcome: the
             # screen is kept, and a resend with the same key finishes the create on it.
-            if replayed or error.outcome == "unknown" or error.code == "rate_limited":
-                raise
-            try:
-                await self._req(
-                    "DELETE",
-                    f"/screens/{screen_id}",
-                    headers={"Idempotency-Key": f"sps-destroy-{screen_id}"},
-                )
-            except SpsError:
-                if error.code not in _PROVIDER_FAULT:
-                    raise error from None  # a refusal is the caller's to see, even if the screen stays
-                # Not deleted, so the create may still have had an effect.
-                raise SpsError(error.code, error.message, outcome="unknown") from None
-            raise
+            if not (replayed or error.outcome == "unknown" or error.code == "rate_limited"):
+                try:
+                    await self._req(
+                        "DELETE",
+                        f"/screens/{screen_id}",
+                        headers={"Idempotency-Key": f"sps-destroy-{screen_id}"},
+                    )
+                except SpsError:
+                    pass  # not deleted: the screen stays, so the create had an effect
+                else:
+                    raise
+            # The screen stays, so the outcome is unknown: the caller resends with the same key.
+            raise SpsError(
+                error.code if error.code in _PROVIDER_FAULT else "unavailable",
+                error.message,
+                outcome="unknown",
+                retry_after_seconds=error.retry_after_seconds,
+            ) from None
 
     async def _read_made(self, screen_id: str) -> dict[str, Any]:
         """A screen this create made, read through a busy API. It exists, so a read that still
@@ -489,6 +510,8 @@ class KubiProvider(Provider):
             try:
                 return await self._json("GET", f"/screens/{screen_id}")
             except SpsError as error:
+                if error.code == "not_found":
+                    raise
                 busy = error.code in ("rate_limited", "unavailable", "timeout")
                 if busy and time.monotonic() < deadline:
                     await asyncio.sleep(min(10, max(1, error.retry_after_seconds or 1)))
@@ -914,12 +937,8 @@ class KubiProvider(Provider):
                 **{f"{stream}_from": offset, f"{other}_from": 1 << 40},
                 max_bytes=min(PAGE_BYTES, limit - offset) if limit > offset else 1,
             )
-            if (
-                page.get("output_dropped")
-                and offset == 0
-                and page.get(f"{stream}_next", 0) > 0
-                and not page.get(stream)
-            ):
+            if page.get("output_dropped"):
+                # The reply starts at the oldest byte Kubi kept, not where it was asked.
                 lost = True
             nxt = int(page.get(f"{stream}_next") or offset)
             if nxt <= offset:

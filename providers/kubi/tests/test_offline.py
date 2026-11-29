@@ -312,7 +312,7 @@ def test_a_refused_create_is_deleted_and_says_so() -> None:
     assert (err.value.code, err.value.outcome) == ("quota_exceeded", "failed")
     with pytest.raises(SpsError) as err:
         asyncio.run(provider(handler(503)).create(CreateRequest(), idempotency_key="k"))
-    assert (err.value.code, err.value.outcome) == ("quota_exceeded", "failed")
+    assert (err.value.code, err.value.outcome) == ("unavailable", "unknown")  # the screen stays
 
 
 def test_a_create_whose_screen_cannot_be_read_is_unknown(monkeypatch) -> None:
@@ -428,7 +428,11 @@ def test_a_rate_limit_during_create_keeps_the_screen() -> None:
     handler, seen = _create_flow("running", replayed=False, env_put=429)
     with pytest.raises(SpsError) as err:
         asyncio.run(provider(handler).create(CreateRequest(env={"A": "1"}), idempotency_key="k"))
-    assert (err.value.code, err.value.retry_after_seconds) == ("rate_limited", 2)
+    assert (err.value.code, err.value.outcome, err.value.retry_after_seconds) == (
+        "unavailable",
+        "unknown",
+        2,
+    )
     assert "DELETE" not in [m for m, _ in seen]
     handler, seen = _create_flow("running", replayed=False, env_put=409)
     with pytest.raises(SpsError):
@@ -587,3 +591,43 @@ def test_a_write_onto_a_directory_is_invalid_request() -> None:
     with pytest.raises(SpsError) as err:
         asyncio.run(provider(handler).files_write(SCREEN["id"], "/tmp", _bytes(b"x"), size=1))
     assert err.value.code == "invalid_request"
+
+
+def test_output_dropped_on_a_later_page_is_lost() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "ex_1", "status": "running"})
+        if "/exec/" in request.url.path:
+            q = request.url.params
+            reply = {
+                "id": "ex_1",
+                "status": "exited",
+                "exit_code": 0,
+                "stderr": "",
+                "stdout_bytes": 20 << 20,
+                "stderr_bytes": 0,
+            }
+            if q.get("until") == "exit":
+                return httpx.Response(200, json={**reply, "stdout": "", "stdout_next": 20 << 20})
+            return httpx.Response(
+                200,
+                json={**reply, "stdout": "late", "stdout_next": 20 << 20, "output_dropped": True},
+            )
+        return httpx.Response(200, json={**SCREEN, "name": "sps-x"})
+
+    with pytest.raises(SpsError) as err:
+        asyncio.run(provider(handler).run(SCREEN["id"], RunRequest(argv=["yes"])))
+    assert (err.value.code, err.value.outcome) == ("provider_error", "unknown")
+
+
+def test_a_replay_after_destroy_returns_the_ended_sandbox() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            body = {"id": "op_1", "screen_id": SCREEN["id"]}
+            return httpx.Response(202, json=body, headers={"Idempotent-Replayed": "true"})
+        return httpx.Response(404, json={"error": {"code": "SCREEN_NOT_FOUND", "message": "gone"}})
+
+    box = asyncio.run(
+        provider(handler).create(CreateRequest(labels={"a": "b"}), idempotency_key="k")
+    )
+    assert (box.id, box.state, dict(box.labels)) == (SCREEN["id"], "destroyed", {"a": "b"})
