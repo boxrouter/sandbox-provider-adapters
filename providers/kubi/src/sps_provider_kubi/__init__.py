@@ -131,10 +131,8 @@ _PROVIDER_FAULT = {"unavailable", "timeout", "provider_error"}  # codes that may
 _BLOCKED = {"hold", "closing", "closed"}  # billing states in which Kubi refuses a start
 _RUNNING = {"provisioning", "starting", "running", "restarting"}
 _STOPPED = {"stopping", "stopped"}
-_GONE = {"deleting", "deleted"}
-_OURS_MAX = (
-    4096  # sandboxes whose env marker is cached  # the only states in which a screen has ended
-)
+_GONE = {"deleting", "deleted"}  # the only states in which a screen has ended
+_OURS_MAX = 4096  # sandboxes whose env marker is cached
 _ENDED = {"exited", "killed", "timed_out"}
 _SIGNALS = {"HUP": 1, "INT": 2, "QUIT": 3, "KILL": 9, "SEGV": 11, "PIPE": 13, "TERM": 15}
 
