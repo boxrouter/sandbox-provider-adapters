@@ -3,7 +3,7 @@
 ## How a provider goes live
 
 1. **Apply.** Send the form at <https://boxrouter.ai/providers>. Say which option in step 2 you want. We reply by email.
-2. **Choose who hosts it.** In the first two options, you run the tester on your own account until it passes. Custom images are optional: without them, your sandboxes serve only the requests that ask for your own image ([BoxRouter's Standard Image](https://boxrouter.ai/docs/providers/standard-image)).
+2. **Choose who hosts it.** In the first two options, you run the tester on your own account until it passes. Custom images are optional: without them, your sandboxes serve only the requests that ask for your own image ([The Standard Image](https://boxrouter.ai/docs/providers/standard-image)).
    - **Host it yourself (preferred).** Serve SPS from your own server and [register its URL](#add-a-native-endpoint). This is the fastest to review, because there is no adapter code to read.
    - **Write an adapter and we host it.** If you cannot run a server, [add an adapter](#add-a-provider) to this repository. After we review and merge it, BoxRouter runs it.
    - **Ask us, if your API is public.** We write it for you. This usually takes longer, because we fit it in around other work.

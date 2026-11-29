@@ -12,7 +12,7 @@ It also implements two optional sections: the directory operations and a termina
 (`terminal_open`, over Example Cloud's own WebSocket), and claims both in discovery.
 It also offers prepared images (`image.prepare`, `image.get`, `image.list` and `image.delete`,
 from a public OCI image), an optional section that lets BoxRouter run its standard image on your
-service ([BoxRouter's Standard Image](https://boxrouter.ai/docs/providers/standard-image)).
+service ([The Standard Image](https://boxrouter.ai/docs/providers/standard-image)).
 Its sizes include 2 vCPU and 4 GiB, the size BoxRouter asks for when a create names none. It does
 not claim two additions that a provider with the means may add: running as a named user
 (`user_selection`) and exact output bytes (`run.base64`); `docs/implement.md` says how.
