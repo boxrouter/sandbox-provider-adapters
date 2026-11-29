@@ -97,7 +97,7 @@ jobs:
           path: pr
           persist-credentials: false
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
-      - name: Fetch the proxy script from main
+      - name: Fetch the proxy and spec-wheel scripts from main
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -105,6 +105,9 @@ jobs:
           gh api -H 'Accept: application/vnd.github.raw' \
             "repos/$GITHUB_REPOSITORY/contents/scripts/live_proxy.py?ref=$GITHUB_SHA" \
             > "$RUNNER_TEMP/live_proxy.py"
+          gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/$GITHUB_REPOSITORY/contents/scripts/latest_spec_wheel.py?ref=$GITHUB_SHA" \
+            > "$RUNNER_TEMP/latest_spec_wheel.py"
       - name: Read the declared credential fields
         run: |
           set -eu
@@ -123,12 +126,21 @@ jobs:
           cat "$RUNNER_TEMP/fields.txt"
       - name: Install the provider and the tester
         # Before any credential is read. The folder's own groups come with it (the example's fake
-        # backend needs its `tools` group); the HTTP extra of the spec package serves the adapter
-        # and runs the tester, so a folder need not declare it.
+        # backend needs its `tools` group); the HTTP extra of the spec package serves the adapter,
+        # so a folder need not declare it. The tester gets its own environment with the newest
+        # public release of the spec, verified against the release's SHA256SUMS: the verdict
+        # never comes from a wheel the pull request vendors.
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           uv sync --locked --all-groups --project "pr/providers/$PROVIDER"
           uv pip install --python "pr/providers/$PROVIDER/.venv/bin/python" "sandbox-provider-spec[http]"
+          wheel=$(uv run --no-project python \
+            "$RUNNER_TEMP/latest_spec_wheel.py" --dest "$RUNNER_TEMP/spec-wheel")
+          uv venv "$RUNNER_TEMP/tester"
+          uv pip install --python "$RUNNER_TEMP/tester/bin/python" \
+            "sandbox-provider-spec[http] @ file://$wheel"
       - name: Assume the provider's test-account role
         id: aws
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
@@ -217,8 +229,8 @@ jobs:
           echo "::add-mask::$token"
           set +e
           SPS_TOKEN="$token" env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
-            uv run --no-sync --project "pr/providers/$PROVIDER" \
-            sandbox-provider-spec test "http://127.0.0.1:$SERVE_PORT" --credential token=SPS_TOKEN \
+            "$RUNNER_TEMP/tester/bin/python" -m sandbox_provider_spec \
+            test "http://127.0.0.1:$SERVE_PORT" --credential token=SPS_TOKEN \
             --output "$RUNNER_TEMP/sps-report.json" 2>&1 | tee "$RUNNER_TEMP/tester.log"
           status=${PIPESTATUS[0]}
           echo "status=$status" >> "$GITHUB_OUTPUT"

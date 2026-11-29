@@ -123,6 +123,29 @@ def check_wheels(provider: str, lock: dict) -> list[str]:
     return failures
 
 
+#: The spec the adapter develops and the live suite's `serve` runs must be a vendored wheel of a
+#: published release; `scripts/check_spec_wheels.py` verifies the wheel against the release's
+#: SHA256SUMS. Any other source (an index name, a git URL) would run arbitrary spec code there.
+SPEC_SOURCE = re.compile(r"^vendor/sandbox_provider_spec-\d+\.\d+\.\d+-py3-none-any\.whl$")
+
+
+def check_spec_source(provider: str, folder: Path, pyproject: dict) -> list[str]:
+    source = (
+        pyproject.get("tool", {}).get("uv", {}).get("sources", {}).get("sandbox-provider-spec", {})
+    )
+    path = source.get("path", "") if isinstance(source, dict) else ""
+    if not SPEC_SOURCE.match(path):
+        return [
+            (
+                f"{provider}: tool.uv.sources must give sandbox-provider-spec as a vendored "
+                "release wheel (vendor/sandbox_provider_spec-<version>-py3-none-any.whl)"
+            )
+        ]
+    if not (folder / path).is_file():
+        return [f"{provider}: {path} does not exist"]
+    return []
+
+
 def version_key(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
 
@@ -274,6 +297,7 @@ def check_folder(
     pyproject = tomllib.loads((folder / "pyproject.toml").read_text())
     failures = check_dependencies(provider, pyproject, policy)
     failures += check_license(provider, pyproject)
+    failures += check_spec_source(provider, folder, pyproject)
     failures += check_wheels(provider, tomllib.loads((folder / "uv.lock").read_text()))
     failures += check_version(root, base, provider, pyproject.get("project", {}).get("version", ""))
     manifests = sorted(folder.glob("src/*/sps-provider.yaml"))
