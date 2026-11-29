@@ -573,3 +573,17 @@ def test_previews_are_not_offered() -> None:
     with pytest.raises(SpsError) as err:
         asyncio.run(provider(lambda r: httpx.Response(500)).preview_link(SCREEN["id"], 8080))
     assert err.value.code == "unsupported"
+
+
+def test_a_write_onto_a_directory_is_invalid_request() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            return httpx.Response(500, json={"error": {"code": "INTERNAL", "message": "is a dir"}})
+        if request.url.path.endswith("/exec"):
+            reply = {"id": "ex_1", "status": "exited", "exit_code": 0, "stdout": "", "stderr": ""}
+            return httpx.Response(200, json={**reply, "stdout_bytes": 0, "stderr_bytes": 0})
+        return httpx.Response(200, json={**SCREEN, "name": "sps-x"})
+
+    with pytest.raises(SpsError) as err:
+        asyncio.run(provider(handler).files_write(SCREEN["id"], "/tmp", _bytes(b"x"), size=1))
+    assert err.value.code == "invalid_request"

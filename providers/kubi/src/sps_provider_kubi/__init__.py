@@ -131,7 +131,10 @@ _PROVIDER_FAULT = {"unavailable", "timeout", "provider_error"}  # codes that may
 _BLOCKED = {"hold", "closing", "closed"}  # billing states in which Kubi refuses a start
 _RUNNING = {"provisioning", "starting", "running", "restarting"}
 _STOPPED = {"stopping", "stopped"}
-_GONE = {"deleting", "deleted"}  # the only states in which a screen has ended
+_GONE = {"deleting", "deleted"}
+_OURS_MAX = (
+    4096  # sandboxes whose env marker is cached  # the only states in which a screen has ended
+)
 _ENDED = {"exited", "killed", "timed_out"}
 _SIGNALS = {"HUP": 1, "INT": 2, "QUIT": 3, "KILL": 9, "SEGV": 11, "PIPE": 13, "TERM": 15}
 
@@ -280,7 +283,10 @@ class KubiProvider(Provider):
             or screen.get("kind") != "disposable"
         ):
             raise SpsError("not_found", f"No sandbox {sandbox_id}")
-        # A screen's name and kind never change, so a command needs no read of its own.
+        # A screen's name and kind never change, so a command needs no read of its own. The cache
+        # is bounded, so one provider serving many sandboxes never grows without end.
+        if len(self._ours) >= _OURS_MAX:
+            self._ours.clear()
         self._ours[sandbox_id] = str(screen.get("name", "")).endswith(ENV_SUFFIX)
         return screen
 
@@ -767,7 +773,11 @@ class KubiProvider(Provider):
             sandbox_id, ["sh", "-c", script, "sps", path, "r" if recursive else "-"]
         )
         if result.exit_code != 0:
-            raise self._path_error(result, path)
+            error = self._path_error(result, path)
+            if recursive and error.code != "not_found":
+                # rm -rf may have removed part of the tree before it failed.
+                raise SpsError("provider_error", error.message, outcome="unknown")
+            raise error
 
     async def files_exists(self, sandbox_id: str, path: str) -> PathInfo:
         result = await self._sh_err(sandbox_id, ["stat", "-c", "%F", "--", path])
@@ -1096,14 +1106,23 @@ class KubiProvider(Provider):
         if size > LIMITS.file_bytes:
             raise SpsError("too_large", f"Files are up to {LIMITS.file_bytes} bytes")
         await self._screen(sandbox_id)
-        resp = await self._req(
-            "PUT",
-            f"/screens/{sandbox_id}/files",
-            params={"path": path},
-            content=data,
-            headers={"Content-Length": str(size), "Content-Type": "application/octet-stream"},
-            timeout=httpx.Timeout(None, connect=10.0, read=300.0),
-        )
+        try:
+            resp = await self._req(
+                "PUT",
+                f"/screens/{sandbox_id}/files",
+                params={"path": path},
+                content=data,
+                headers={"Content-Length": str(size), "Content-Type": "application/octet-stream"},
+                timeout=httpx.Timeout(None, connect=10.0, read=300.0),
+            )
+        except SpsError as error:
+            # Kubi refuses a write onto a directory, changing nothing, but not with its own code.
+            if (
+                error.code in _PROVIDER_FAULT
+                and (await self._sh(sandbox_id, ["test", "-d", path])).exit_code == 0
+            ):
+                raise SpsError("invalid_request", f"{path} is a directory") from None
+            raise
         body = resp.json()
         return FileInfo(path=body.get("path", path), size=int(body.get("size_bytes", size)))
 
