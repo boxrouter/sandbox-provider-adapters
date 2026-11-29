@@ -26,12 +26,16 @@ MIN_LIFETIME_S = 60  # the shortest end time Kubi takes
 MAX_WAIT_S = 25  # Kubi's long poll on exec and operations
 PAGE_BYTES = 1 << 20  # the most output of one stream that one exec read returns
 LIST_LIMIT = 100
-MAX_PORTS = 3  # open ports per screen
 NAME_PREFIX = "sps-"  # every screen the adapter makes; it never touches another screen
 ENV_PATH = "/home/user/.config/sps/env.sh"  # create-time env, sourced before each command
-ENV_LABEL = (
-    "kubi.sps-adapter/env"  # Kubi-side marker that a screen has ENV_PATH; never shown as a label
-)
+ENV_SUFFIX = "-e"  # ends the name of a screen that has ENV_PATH, so every label stays the caller's
+ENV_BYTES = 65536  # SPS: a create's or a command's env, names and values together
+OUTBOUND = ["http", "any_tcp", "udp"]
+# The sections a class claims, each with its one variant; create refuses any other knob or value.
+GATES: dict[str, list[dict[str, object]]] = {
+    "pause_resume": [{"keeps": "files_only"}],
+    "processes": [{"input": False, "cancel": True, "reattach": True}],
+}
 HOME = "/home/user"
 COST_FINAL_WITHIN_S = 300  # a deleted screen's charges are all made before it is deleted
 LIMITS = Limits(
@@ -62,7 +66,7 @@ def build_discovery(provider_id: str, provider_name: str) -> Discovery:
             "default_cwd": HOME,
             "default_user": "user",
             "root": ["sudo"],
-            "outbound_traffic": ["http", "any_tcp", "udp"],
+            "outbound_traffic": list(OUTBOUND),
             "long_running": True,
             "extendable_lifetime": True,
             # A paused (stopped) disposable screen is deleted after 7 days stopped.
@@ -84,12 +88,9 @@ def build_discovery(provider_id: str, provider_name: str) -> Discovery:
                 minimum_seconds=60,
             ),
         ),
-        gates={
-            "pause_resume": [{"keeps": "files_only"}],
-            "processes": [{"input": False, "cancel": True, "reattach": True}],
-            # `previews` is NOT claimed: SPS's preview tests ask for a link that stops after 60 s, and a Kubi
-            # port link lasts until the port is closed. preview_link and preview_revoke stay for when it can.
-        },
+        # `previews` is not claimed: SPS's preview tests ask for a link that stops after 60 s, and a Kubi
+        # port link lasts until the port is closed.
+        gates={gate: [dict(v) for v in variants] for gate, variants in GATES.items()},
         operations=(
             "files.list",
             "files.mkdir",

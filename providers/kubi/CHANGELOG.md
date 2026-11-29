@@ -8,4 +8,13 @@
 - Sections `pause_resume` (stop and start, `keeps: files_only`) and `processes` (cancel and reattach, no input).
 - Operations `files.list`, `files.mkdir`, `files.remove`, `files.exists`, `labels.update` and `account.capacity`
   (with the account's templates as `stored_artifacts`).
-- Tested with SPS 0.5.195.
+- `destroy` reports `destroyed` only when Kubi accepted the delete or the screen is already ending.
+- A replayed `create` returns its sandbox and never deletes it; a rate limit during a create keeps the screen.
+- Only `deleting` and `deleted` are `destroyed`; `waiting` and states Kubi adds later are live.
+- `create` refuses a knob or value its claims do not have, and meets `outbound_traffic` as discovery states it.
+- A request that names a `user` is `unsupported`.
+- The env marker is the screen's name, not a label, so all 32 labels are the caller's.
+- argv items up to SPS's 32 KiB and 64 KiB of env reach the program, through a launcher file past Kubi's exec limits.
+- Output whose start Kubi no longer keeps is `provider_error`, outcome `unknown`, not `too_large`.
+- No preview operations while `previews` is not claimed.
+- Tested with SPS 0.5.205.

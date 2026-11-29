@@ -12,7 +12,7 @@ its own VM (`kernel: dedicated`), in France (`kubi:eu-1`). It calls only Kubi's 
 | SPS | Kubi |
 | --- | --- |
 | `create` | `POST /v1/screens` (disposable, `ends_in_s` = `lifetime_seconds`, the consumer's `Idempotency-Key`), then the create operation until it runs |
-| `get`, `list`, `destroy` | `GET /v1/screens/{id}`, `GET /v1/screens?kind=disposable&label=`, `DELETE` |
+| `get`, `list`, `destroy` | `GET /v1/screens/{id}`, `GET /v1/screens?kind=disposable&label=`, `DELETE` (a refusal stays a `conflict`) |
 | `run`, `process.*` | `POST /v1/screens/{id}/exec` with `argv` (no shell), long-polled; output read by byte offset |
 | `files.read`, `files.write` | `GET`/`PUT /v1/screens/{id}/files`, streamed, up to 1 GiB |
 | `files.list`, `mkdir`, `remove`, `exists` | exec, with links never followed |
@@ -24,8 +24,13 @@ its own VM (`kernel: dedicated`), in France (`kubi:eu-1`). It calls only Kubi's 
 - The adapter only reads, lists and deletes screens named `sps-...`, the ones it made, so a key that also holds an
   account's own screens never lets a consumer touch them.
 - The screen's name carries digests of the `Idempotency-Key` and the request, so a replay with another body is `conflict`.
+  A replay with the same body returns the first create's sandbox as it is now, and never deletes it.
+- A create deletes its new screen only when Kubi refused it (a failed start, a refused env file), never after a
+  rate limit or an unknown outcome: a resend with the same key finishes the create on the same screen.
 - Create-time `env` goes into `/home/user/.config/sps/env.sh` (mode 0600), sourced before each command; the
-  command's own `env` wins.
+  command's own `env` wins. The screen's name ends in `-e` when it has one, so all 32 labels are the caller's.
+- States: `deleting` and `deleted` are `destroyed`, `stopping` and `stopped` are `paused`, `failed` is `stopped`,
+  and every other state, `waiting` or one Kubi adds later, is `running`.
 - Lifetimes run from 60 s to 30 days; Kubi deletes the screen at its end time, checked every 10 s. A create
   with no lifetime makes a screen with no end time, as Kubi's own API does.
 - A paused (stopped) sandbox is deleted after 7 days stopped.
@@ -33,11 +38,14 @@ its own VM (`kernel: dedicated`), in France (`kubi:eu-1`). It calls only Kubi's 
 
 ## Limits to know
 
-- A command's argv is at most 200 items of 4,000 characters each (Kubi's exec), short of SPS's 32 KiB element;
-  longer input goes through a file. Create-time `env` adds its variables to that count.
+- One Kubi exec call takes 200 argv items of 4,000 characters and 50 env names of 4,000 characters. A command
+  past that goes into a file in `/tmp` that a bash launcher reads, deletes and execs, so SPS's 32 KiB argument and
+  64 KiB of env reach the program unchanged, at the cost of one more call.
 - Kubi allows 10 calls a second per screen. The adapter reads a screen once to check it is its own, then a command
   is one exec call (two with `cwd`). A busy consumer can get `rate_limited` with `retry_after`.
-- Env names are shell names of up to 64 characters, at most 50 per call, as Kubi's exec takes them.
+- Env names are shell names; a create's or a command's env is at most 64 KiB.
+- Kubi keeps the last 16 MiB of each stream of a command (1 MiB on a busy screen). A `run` whose output's start
+  fell out of that is `provider_error` with outcome `unknown`: the command ran, so it is never rerun blindly.
 - `run` takes its time limit in whole seconds, rounded up.
 
 ## Run the tester
@@ -54,4 +62,5 @@ $ uv run --group tools sandbox-provider-spec test kubi --credential api_key=KUBI
 
 Kubi has these natively, outside this adapter: the desktop (screenshots, input, accessibility tree, live view),
 templates and per-screen snapshots, and ports (3 per screen). They map to SPS's `desktop`, `snapshots` and
-`previews` sections. `previews` needs a link that expires, which a Kubi port link does not yet do.
+`previews` sections. `previews` needs a link that expires, which a Kubi port link does not yet do, so the adapter
+has no preview operations. A request that names a `user` is `unsupported`: `user_selection` is not claimed.

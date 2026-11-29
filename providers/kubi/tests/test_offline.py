@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import subprocess
 
@@ -14,7 +15,7 @@ from sandbox_provider_spec.v1 import CreateRequest, RunRequest, SpsError
 
 import sps_provider_kubi
 from sps_provider_kubi import KubiProvider
-from sps_provider_kubi.facts import ENV_LABEL, ENV_PATH
+from sps_provider_kubi.facts import ENV_PATH, ENV_SUFFIX
 
 SCREEN = {
     "id": "scr_aaaaaaaaaaaaaaaaaaaa",
@@ -168,8 +169,13 @@ def test_static_discovery_needs_no_credentials() -> None:
     assert d.spec_version == "1.1" and d.limits.file_bytes == 1 << 30
 
 
-def _exec_reply(argv_seen: list[list[str]]):
+def _exec_reply(
+    argv_seen: list[list[str]], files: dict[str, bytes] | None = None, env: bool = True
+):
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/files") and request.method == "PUT":
+            (files if files is not None else {})[request.url.params["path"]] = request.content
+            return httpx.Response(200, json={"path": request.url.params["path"], "size_bytes": 1})
         if request.url.path.endswith("/exec"):
             argv_seen.append(json.loads(request.content)["argv"])
             return httpx.Response(
@@ -184,8 +190,8 @@ def _exec_reply(argv_seen: list[list[str]]):
                     "stderr_bytes": 0,
                 },
             )
-        labels = {**SCREEN["labels"], ENV_LABEL: "1"}
-        return httpx.Response(200, json={**SCREEN, "name": "sps-x", "labels": labels})
+        name = "sps-x" + (ENV_SUFFIX if env else "")
+        return httpx.Response(200, json={**SCREEN, "name": name})
 
     return handler
 
@@ -221,10 +227,13 @@ def test_a_command_reads_the_screen_once() -> None:
 
 def test_call_env_names_are_checked_too() -> None:
     p = provider(_exec_reply([]))
-    for env in ({"A-B": "1"}, {"A" * 65: "1"}, {f"V{i}": "1" for i in range(51)}):
+    for env in ({"A-B": "1"}, {"1A": "1"}, {"A": "nul\0byte"}):
         with pytest.raises(SpsError) as err:
             asyncio.run(p.run(SCREEN["id"], RunRequest(argv=["true"], env=env)))
         assert err.value.code == "invalid_request"
+    with pytest.raises(SpsError) as err:
+        asyncio.run(p.run(SCREEN["id"], RunRequest(argv=["true"], env={"A": "x" * 65536})))
+    assert err.value.code == "too_large"
 
 
 def _me(credit: str, state: str) -> dict:
@@ -306,7 +315,9 @@ def test_a_refused_create_is_deleted_and_says_so() -> None:
     assert (err.value.code, err.value.outcome) == ("quota_exceeded", "failed")
 
 
-def test_a_create_whose_screen_cannot_be_read_is_unknown() -> None:
+def test_a_create_whose_screen_cannot_be_read_is_unknown(monkeypatch) -> None:
+    monkeypatch.setattr(sps_provider_kubi, "READ_WAIT_S", 0)
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
             return httpx.Response(202, json={"id": "op_1", "screen_id": SCREEN["id"]})
@@ -331,3 +342,234 @@ def test_a_key_still_in_use_is_a_conflict_to_retry() -> None:
             )
         )
     assert err.value.code == "conflict" and err.value.retry_after_seconds == 2
+
+
+# -- the review of 2026-11-29 ---------------------------------------------------------
+
+
+def _no_sleep(monkeypatch) -> None:
+    async def no_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(sps_provider_kubi.asyncio, "sleep", no_sleep)
+
+
+def _destroy(state_after_409: str | None, state: str = "running"):
+    calls: list[str] = []
+    reads = iter([state, state_after_409])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        if request.method == "DELETE":
+            body = {
+                "error": {
+                    "code": "OPERATION_IN_PROGRESS",
+                    "message": "stopping",
+                    "outcome": "not_applied",
+                }
+            }
+            return httpx.Response(409, json=body)
+        return httpx.Response(200, json={**SCREEN, "name": "sps-x", "state": next(reads)})
+
+    return handler, calls
+
+
+def test_destroy_reports_destroyed_only_when_kubi_accepted_the_end() -> None:
+    handler, calls = _destroy("stopping")
+    with pytest.raises(SpsError) as err:
+        asyncio.run(provider(handler).destroy(SCREEN["id"]))
+    assert err.value.code == "conflict" and err.value.retry_after_seconds
+    handler, calls = _destroy("deleting")
+    assert asyncio.run(provider(handler).destroy(SCREEN["id"])).state == "destroyed"
+    handler, calls = _destroy(None, state="deleting")
+    assert asyncio.run(provider(handler).destroy(SCREEN["id"])).state == "destroyed"
+    assert "DELETE" not in calls
+
+
+def _create_flow(screen_state: str, replayed: bool, env_put: int = 200):
+    seen: list[tuple[str, str]] = []
+    name: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        if request.method == "POST":
+            name["n"] = json.loads(request.content)["name"]
+            headers = {"Idempotent-Replayed": "true"} if replayed else {}
+            return httpx.Response(
+                202, json={"id": "op_1", "screen_id": SCREEN["id"]}, headers=headers
+            )
+        if request.method == "DELETE":
+            return httpx.Response(202, json={"id": "op_2"})
+        if request.method == "PUT":
+            if env_put == 200:
+                return httpx.Response(200, json={"path": ENV_PATH, "size_bytes": 1})
+            code = "SCREEN_NOT_RUNNING" if env_put == 409 else "RATE_LIMITED"
+            return httpx.Response(
+                env_put, json={"error": {"code": code, "message": "no", "retry_after": 2}}
+            )
+        if "/operations/" in request.url.path:
+            return httpx.Response(200, json={"id": "op_1", "status": "succeeded"})
+        return httpx.Response(200, json={**SCREEN, "name": name["n"], "state": screen_state})
+
+    return handler, seen
+
+
+def test_a_replayed_create_returns_its_sandbox_and_never_deletes_it() -> None:
+    handler, seen = _create_flow("stopped", replayed=True)
+    box = asyncio.run(provider(handler).create(CreateRequest(env={"A": "1"}), idempotency_key="k"))
+    assert box.state == "paused" and not [m for m, _ in seen if m in ("DELETE", "PUT")]
+    handler, seen = _create_flow("running", replayed=True, env_put=409)
+    with pytest.raises(SpsError):
+        asyncio.run(provider(handler).create(CreateRequest(env={"A": "1"}), idempotency_key="k"))
+    assert "DELETE" not in [m for m, _ in seen]
+
+
+def test_a_rate_limit_during_create_keeps_the_screen() -> None:
+    handler, seen = _create_flow("running", replayed=False, env_put=429)
+    with pytest.raises(SpsError) as err:
+        asyncio.run(provider(handler).create(CreateRequest(env={"A": "1"}), idempotency_key="k"))
+    assert (err.value.code, err.value.retry_after_seconds) == ("rate_limited", 2)
+    assert "DELETE" not in [m for m, _ in seen]
+    handler, seen = _create_flow("running", replayed=False, env_put=409)
+    with pytest.raises(SpsError):
+        asyncio.run(provider(handler).create(CreateRequest(env={"A": "1"}), idempotency_key="k"))
+    assert "DELETE" in [m for m, _ in seen]  # a fresh create that was refused is cleaned up
+
+
+def test_only_ended_screens_are_destroyed() -> None:
+    states = {
+        "waiting": "running",
+        "migrating": "running",
+        "provisioning": "running",
+        "stopped": "paused",
+        "failed": "stopped",
+        "deleting": "destroyed",
+        "deleted": "destroyed",
+    }
+    for kubi, sps in states.items():
+        screen = {**SCREEN, "name": "sps-x", "state": kubi}
+        assert KubiProvider._to_sandbox(screen).state == sps, kubi
+    page = {"data": [{**SCREEN, "name": "sps-x", "state": "waiting"}], "next": None}
+    listed = asyncio.run(provider(lambda r: httpx.Response(200, json=page)).list())
+    assert len(listed.sandboxes) == 1
+
+
+def test_dropped_output_is_a_provider_error_of_unknown_outcome() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/exec" in request.url.path:
+            reply = {
+                "id": "ex_1",
+                "status": "exited",
+                "exit_code": 0,
+                "stdout": "tail",
+                "stderr": "",
+                "stdout_bytes": 40 << 20,
+                "stdout_next": 40 << 20,
+                "stderr_bytes": 0,
+                "output_dropped": True,
+            }
+            return httpx.Response(200, json=reply)
+        return httpx.Response(200, json={**SCREEN, "name": "sps-x"})
+
+    with pytest.raises(SpsError) as err:
+        asyncio.run(provider(handler).run(SCREEN["id"], RunRequest(argv=["yes"])))
+    assert (err.value.code, err.value.outcome) == ("provider_error", "unknown")
+
+
+def _refused(request: CreateRequest) -> str:
+    with pytest.raises(SpsError) as err:
+        asyncio.run(provider(lambda r: httpx.Response(500)).create(request, idempotency_key="k"))
+    return err.value.code
+
+
+def test_create_meets_only_the_claimed_knobs_and_every_stated_fact(monkeypatch) -> None:
+    handler, _ = _create_flow("running", replayed=False)
+    meets = [
+        CreateRequest(requirements={"pause_resume": {"keeps": "files_only"}}),
+        CreateRequest(requirements={"pause_resume": {"keeps": ["files_only", "files_and_memory"]}}),
+        CreateRequest(requirements={"pause_resume": {"keeps": "any"}, "processes": {}}),
+        CreateRequest(requirements={"processes": {"cancel": True, "input": False}}),
+        CreateRequest(resources={"outbound_traffic": ["udp", "any_tcp"], "region": "EEA"}),
+        CreateRequest(resources={"disk_min_mib": 40000, "kernel": ["dedicated"]}),
+    ]
+    for request in meets:
+        assert (
+            asyncio.run(provider(handler).create(request, idempotency_key="k")).state == "running"
+        )
+    refused = [
+        CreateRequest(requirements={"pause_resume": {"keeps": "files_and_memory"}}),
+        CreateRequest(requirements={"processes": {"input": True}}),
+        CreateRequest(requirements={"processes": {"cancel": "yes"}}),
+        CreateRequest(requirements={"processes": {"timeout": 5}}),
+        CreateRequest(requirements={"previews": {}}),
+        CreateRequest(resources={"outbound_traffic": ["smtp"]}),
+        CreateRequest(resources={"region": "US"}),
+    ]
+    for request in refused:
+        assert _refused(request) == "unsupported", request
+
+
+def test_a_request_that_names_a_user_is_unsupported() -> None:
+    p = provider(_exec_reply([]))
+    calls = [
+        p.run(SCREEN["id"], RunRequest(argv=["id"], user="user")),
+        p.process_start(
+            SCREEN["id"], sps_provider_kubi.ProcessStartRequest(argv=["id"], user="user")
+        ),
+        p.files_write(SCREEN["id"], "/tmp/f", _bytes(b"x"), size=1, user="user"),
+    ]
+    for call in calls:
+        with pytest.raises(SpsError) as err:
+            asyncio.run(call)
+        assert err.value.code == "unsupported"
+
+
+async def _bytes(data: bytes):
+    yield data
+
+
+def test_all_32_labels_are_the_caller_s_and_the_env_mark_is_the_name() -> None:
+    handler, seen = _create_flow("running", replayed=False)
+    posted: list[dict] = []
+
+    def h(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posted.append(json.loads(request.content))
+        return handler(request)
+
+    labels = {f"l{i}": "v" for i in range(31)} | {"kubi.sps-adapter/env": "mine"}
+    asyncio.run(
+        provider(h).create(CreateRequest(labels=labels, env={"A": "1"}), idempotency_key="k")
+    )
+    assert posted[0]["labels"] == labels and posted[0]["name"].endswith(ENV_SUFFIX)
+
+
+def test_a_32_kib_argument_and_64_kib_of_env_reach_the_program(tmp_path) -> None:
+    for has_env in (False, True):
+        argv_seen: list[list[str]] = []
+        files: dict[str, bytes] = {}
+        p = provider(_exec_reply(argv_seen, files, env=has_env))
+        big = "x" * 32000 + "'\"$HOME\n--"
+        env = {f"V{i}": "y" * 1000 for i in range(60)}
+        script = (
+            "import hashlib, os, sys; "
+            "print(hashlib.sha256(sys.argv[1].encode()).hexdigest(), len(os.environ['V59']), os.environ.get('A'))"
+        )
+        asyncio.run(p.run(SCREEN["id"], RunRequest(argv=["python3", "-c", script, big], env=env)))
+        ((path, launcher),) = files.items()
+        assert argv_seen[0][:2] == ["/bin/bash", "-c"] and argv_seen[0][-1] == path
+        local = tmp_path / f"launch-{has_env}"
+        local.write_bytes(launcher)
+        env_file = tmp_path / "env.sh"
+        env_file.write_text("export A=from-create\n")
+        argv = [a.replace(ENV_PATH, str(env_file)) for a in argv_seen[0][:-1]] + [str(local)]
+        out = subprocess.run(argv, capture_output=True, text=True, check=True).stdout.split()
+        want = hashlib.sha256(big.encode()).hexdigest()
+        assert out == [want, "1000", "from-create" if has_env else "None"]
+        assert not local.exists()  # the launcher deletes its file
+
+
+def test_previews_are_not_offered() -> None:
+    with pytest.raises(SpsError) as err:
+        asyncio.run(provider(lambda r: httpx.Response(500)).preview_link(SCREEN["id"], 8080))
+    assert err.value.code == "unsupported"
