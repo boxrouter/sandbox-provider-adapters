@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: BoxRouter, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""The template adapter: a `Provider` over Example Cloud (`template/fake_cloud/`).
+"""The template adapter: an SPS `Provider` over Example Cloud (`template/fake_cloud/`).
 
 Example Cloud's API is deliberately not shaped like the standard, so each method shows a real
 translation; a comment above it names the Example Cloud call it maps. Example Cloud returns no
@@ -11,6 +11,12 @@ Cloud lists only running machines, so a replayed create is found only while the 
 Snapshots map to Example Cloud's images: `docker commit` of a machine, listed, described and
 deleted through `/images`, with usage records of each image's size. A restore is a machine created
 from an image. An image's labels are kept as a JSON tag, because image tags cannot hold every key.
+
+Prepared images (section 19, which SPS 1.2 requires on every Linux class) map to Example Cloud's
+built images: `POST /images` pulls a public OCI image at its digest and applies the settings the
+caller resolved (environment, directory, user). They carry the tag `sps.kind=prepared`, which keeps
+them apart from snapshots. A create that names `{"provider_artifact": "<id>"}` starts a machine
+from one.
 """
 
 from __future__ import annotations
@@ -33,12 +39,18 @@ from sandbox_provider_spec.v1 import (
     DirectoryEntry,
     DirectoryPage,
     Discovery,
+    DockerfileSource,
     EntryType,
     FileInfo,
     FileStream,
+    ImageDeleteResult,
+    ImagePage,
+    ImageRequest,
+    OciSource,
     OutputChunk,
     OutputPage,
     PathInfo,
+    PreparedImage,
     Process,
     ProcessStartRequest,
     Provider,
@@ -56,11 +68,17 @@ from sandbox_provider_spec.v1 import (
     TerminalRequest,
 )
 
-from sps_provider_example.create_spec import fingerprint, plan_create, snapshot_fingerprint
+from sps_provider_example.create_spec import (
+    fingerprint,
+    image_fingerprint,
+    plan_create,
+    snapshot_fingerprint,
+)
 from sps_provider_example.facts import (
     CLASS,
     HOURS_PER_MONTH,
     IMAGE,
+    KIND_PREPARED,
     LIMITS,
     LIST_LIMIT,
     MAX_RUN_S,
@@ -69,6 +87,7 @@ from sps_provider_example.facts import (
     REGION,
     TAG_BODY,
     TAG_IDEM,
+    TAG_KIND,
     TAG_LABEL,
     TAG_LABELS,
     build_discovery,
@@ -84,6 +103,21 @@ _ENTRY_TYPES: dict[str, EntryType] = {
 
 def _stamp(text: str) -> datetime:
     return datetime.fromisoformat(text)
+
+
+def _prepared(image: Mapping[str, Any]) -> bool:
+    """Whether an Example Cloud image is a prepared image, not a snapshot."""
+    return bool(image["tags"].get(TAG_KIND) == KIND_PREPARED)
+
+
+def _pull_reference(source: OciSource) -> str:
+    """The image at the caller's digest: a tag in the reference names nothing once the digest
+    does, so it is dropped."""
+    name = source.oci.split("@", 1)[0]
+    head, _, last = name.rpartition("/")
+    if ":" in last:
+        name = f"{head}/{last.split(':', 1)[0]}" if head else last.split(":", 1)[0]
+    return f"{name}@{source.digest}"
 
 
 # Opens the WebSocket of an Example Cloud terminal; a test replaces it with a stand-in.
@@ -143,7 +177,7 @@ class ExampleTerminal(Terminal):
 
 
 class ExampleProvider(Provider):
-    """An SPS provider over Example Cloud's machine API."""
+    """A provider of SPS 1.2 over Example Cloud's machine API."""
 
     def __init__(
         self,
@@ -161,6 +195,10 @@ class ExampleProvider(Provider):
             transport=transport,
             timeout=httpx.Timeout(60.0, connect=10.0),
         )
+        # Create replays this process has answered: key → (body fingerprint, sandbox).
+        # Example Cloud's machine list drops machines that have ended, so a replay after the
+        # first sandbox ended cannot be found by tag; the adapter keeps its own record.
+        self._replays: dict[str, tuple[str, Sandbox]] = {}
 
     # -- transport ------------------------------------------------------------
 
@@ -218,9 +256,11 @@ class ExampleProvider(Provider):
     async def _to_sandbox(self, machine: dict[str, Any]) -> Sandbox:
         mid = machine["machine_id"]
         meta = await self._read_meta(mid)
+        image = IMAGE
         if meta is not None:
             size = Size(cpu=meta["size"]["cpu"], memory_mib=meta["size"]["memory_mib"])
             labels = dict(meta["labels"])
+            image = meta.get("image", IMAGE)
         else:
             # The meta file is gone with the container; usage records outlive it.
             usage = await self._json("GET", f"/machines/{mid}/usage")
@@ -233,7 +273,7 @@ class ExampleProvider(Provider):
             state="running" if machine["status"] == "running" else "destroyed",
             size=size,
             region=REGION,
-            image=IMAGE,
+            image=image,
             labels=labels,
             created_at=_stamp(machine["created"]),
             ends_at=ends,
@@ -260,14 +300,27 @@ class ExampleProvider(Provider):
             snapshot_size = (await self.snapshot_get(request.snapshot)).size
         spec, meta = plan_create(request, snapshot_size)
         spec["tags"].update({TAG_IDEM: idempotency_key, TAG_BODY: fingerprint(request)})
-        page = await self._machines((TAG_IDEM, idempotency_key), limit=1)
-        if page["machines"]:
-            same = await self._machines(
-                (TAG_IDEM, idempotency_key), (TAG_BODY, spec["tags"][TAG_BODY]), limit=1
-            )
-            if not same["machines"]:
+        replay = self._replays.get(idempotency_key)
+        if replay is None:
+            page = await self._machines((TAG_IDEM, idempotency_key), limit=1)
+            if page["machines"]:
+                same = await self._machines(
+                    (TAG_IDEM, idempotency_key), (TAG_BODY, spec["tags"][TAG_BODY]), limit=1
+                )
+                if not same["machines"]:
+                    raise SpsError("conflict", "Idempotency-Key was used with a different body")
+                replay = (spec["tags"][TAG_BODY], await self._to_sandbox(same["machines"][0]))
+                self._replays[idempotency_key] = replay
+        if replay is not None:
+            if replay[0] != spec["tags"][TAG_BODY]:
                 raise SpsError("conflict", "Idempotency-Key was used with a different body")
-            return await self._to_sandbox(same["machines"][0])
+            try:
+                # A fresh read reports the first sandbox's state now, which may be `destroyed`.
+                return await self.get(replay[1].id)
+            except SpsError as error:
+                if error.code != "not_found":
+                    raise
+                return replay[1]
         machine = await self._json("POST", "/machines", json=spec)
         try:
             raw = json.dumps(meta).encode()
@@ -281,7 +334,9 @@ class ExampleProvider(Provider):
         except SpsError as error:
             if error.code != "not_found":
                 raise
-        return await self._to_sandbox(machine)
+        sandbox = await self._to_sandbox(machine)
+        self._replays[idempotency_key] = (spec["tags"][TAG_BODY], sandbox)
+        return sandbox
 
     async def get(self, sandbox_id: str) -> Sandbox:
         # GET /machines/{id}, with the meta file (or the usage record) for the rest.
@@ -320,6 +375,10 @@ class ExampleProvider(Provider):
     async def run(self, sandbox_id: str, request: RunRequest) -> RunResult:
         # POST /machines/{id}/exec. A missing workdir is a generic failure there,
         # so a cwd is probed first to give the standard's not_found.
+        if request.user is not None:
+            raise SpsError("unsupported", "Example Cloud runs every command as root")
+        if request.output != "text":
+            raise SpsError("unsupported", "Example Cloud reports exec output as text")
         if request.cwd is not None:
             probe = [
                 "python3",
@@ -376,9 +435,17 @@ class ExampleProvider(Provider):
         return FileStream(size=int(length) if length else None, chunks=chunks())
 
     async def files_write(
-        self, sandbox_id: str, path: str, data: AsyncIterable[bytes], *, size: int
+        self,
+        sandbox_id: str,
+        path: str,
+        data: AsyncIterable[bytes],
+        *,
+        size: int,
+        user: str | None = None,
     ) -> FileInfo:
         # PUT /machines/{id}/fs?path= streams the body with the declared length.
+        if user is not None:
+            raise SpsError("unsupported", "Example Cloud writes files as root")
         resp = await self._req(
             "PUT",
             f"/machines/{sandbox_id}/fs",
@@ -434,6 +501,8 @@ class ExampleProvider(Provider):
         # POST /machines/{id}/jobs; a job is a detached exec with a retained log.
         if request.stdin:
             raise SpsError("unsupported", "Example Cloud jobs take no stdin")
+        if request.user is not None:
+            raise SpsError("unsupported", "Example Cloud runs every process as root")
         body: dict[str, Any] = {"cmd": list(request.argv), "env": dict(request.env)}
         if request.cwd is not None:
             body["dir"] = request.cwd
@@ -538,8 +607,9 @@ class ExampleProvider(Provider):
         found = await self._json(
             "GET", "/images", params=[("tag", f"{TAG_IDEM}:{idempotency_key}")]
         )
-        if found["images"]:
-            image = found["images"][0]
+        replays = [item for item in found["images"] if not _prepared(item)]
+        if replays:
+            image = replays[0]
             if image["tags"].get(TAG_BODY) != tags[TAG_BODY]:
                 raise SpsError("conflict", "Idempotency-Key was used with a different body")
             return self._to_snapshot(image)
@@ -552,8 +622,11 @@ class ExampleProvider(Provider):
         return self._to_snapshot(image)
 
     async def snapshot_get(self, snapshot_id: str) -> Snapshot:
-        # GET /images/{id}; a deleted image is unknown there.
-        return self._to_snapshot(await self._json("GET", f"/images/{snapshot_id}"))
+        # GET /images/{id}; a deleted image is unknown there, and so is a prepared image here.
+        image = await self._json("GET", f"/images/{snapshot_id}")
+        if _prepared(image):
+            raise SpsError("not_found", f"No snapshot {snapshot_id}")
+        return self._to_snapshot(image)
 
     async def snapshot_list(
         self,
@@ -577,7 +650,7 @@ class ExampleProvider(Provider):
         if cursor:
             query.append(("page_token", cursor))
         page = await self._json("GET", "/images", params=query)
-        found = [self._to_snapshot(item) for item in page["images"]]
+        found = [self._to_snapshot(item) for item in page["images"] if not _prepared(item)]
         if local:
             found = [s for s in found if all(s.labels.get(k) == v for k, v in local.items())]
         return SnapshotPage(snapshots=found, next_cursor=page["next_page_token"])
@@ -612,6 +685,114 @@ class ExampleProvider(Provider):
             as_of=as_of,
             snapshot_id=snapshot_id,
         )
+
+    # -- prepared images ---------------------------------------------------------
+
+    @staticmethod
+    def _to_prepared(image: Mapping[str, Any]) -> PreparedImage:
+        # Example Cloud's build is done when its call returns, so an image it lists is `ready`,
+        # and a built image fits a machine of any size (the class states no `image_binds`).
+        return PreparedImage(
+            id=image["image_id"],
+            state="ready",
+            error=None,
+            resources=None,
+            stored_bytes=image["size_bytes"],
+            labels=json.loads(image["tags"].get(TAG_LABELS, "{}")),
+            created_at=_stamp(image["created"]),
+        )
+
+    async def image_prepare(
+        self,
+        request: ImageRequest,
+        *,
+        context: AsyncIterable[bytes] | None = None,
+        context_size: int | None = None,
+        idempotency_key: str,
+    ) -> PreparedImage:
+        # GET /images?tag=sps.kind:prepared&tag=sps.idem:<key> finds a replay, then POST /images
+        # pulls the image at its digest and builds it with the settings the caller resolved:
+        # Example Cloud reads none of them from a registry. Its build is done when it returns.
+        del context_size
+        source = request.source
+        if isinstance(source, DockerfileSource):
+            raise SpsError("unsupported", "Example Cloud builds no Dockerfile")
+        if context is not None:
+            raise SpsError("invalid_request", "Only a Dockerfile takes a build context")
+        if not isinstance(source, OciSource):
+            raise SpsError("unsupported", "Example Cloud pulls only public OCI images")
+        tags = {
+            TAG_KIND: KIND_PREPARED,
+            TAG_IDEM: idempotency_key,
+            TAG_BODY: image_fingerprint(request),
+            TAG_LABELS: json.dumps(dict(request.labels), sort_keys=True),
+            **{f"{TAG_LABEL}{k}": v for k, v in request.labels.items() if "/" not in k},
+        }
+        found = await self._json(
+            "GET",
+            "/images",
+            params=[
+                ("tag", f"{TAG_KIND}:{KIND_PREPARED}"),
+                ("tag", f"{TAG_IDEM}:{idempotency_key}"),
+            ],
+        )
+        if found["images"]:
+            image = found["images"][0]
+            if image["tags"].get(TAG_BODY) != tags[TAG_BODY]:
+                raise SpsError("conflict", "Idempotency-Key was used with a different request")
+            return self._to_prepared(image)
+        config = source.config
+        body = {
+            "pull": _pull_reference(source),
+            "env": dict(config.env),
+            "dir": config.workdir,
+            "user": config.user,
+            "tags": tags,
+        }
+        image = await self._json(
+            "POST", "/images", json=body, timeout=httpx.Timeout(600.0, connect=10.0)
+        )
+        return self._to_prepared(image)
+
+    async def image_get(self, image_id: str) -> PreparedImage:
+        # GET /images/{id}; a deleted image is unknown there, and so is a snapshot here.
+        image = await self._json("GET", f"/images/{image_id}")
+        if not _prepared(image):
+            raise SpsError("not_found", f"No prepared image {image_id}")
+        return self._to_prepared(image)
+
+    async def image_list(
+        self,
+        *,
+        labels: Mapping[str, str] | None = None,
+        cursor: str | None = None,
+        limit: int = 100,
+    ) -> ImagePage:
+        # GET /images?tag=sps.kind:prepared&tag=l.<k>:<v>&page_token=; "/" keys are checked
+        # locally, as for snapshots.
+        if not 1 <= limit <= LIST_LIMIT:
+            raise SpsError("invalid_request", f"limit must be 1 to {LIST_LIMIT}")
+        query: list[tuple[str, str]] = [("tag", f"{TAG_KIND}:{KIND_PREPARED}")]
+        local: dict[str, str] = {}
+        for key, value in dict(labels or {}).items():
+            if "/" in key:
+                local[key] = value
+            else:
+                query.append(("tag", f"{TAG_LABEL}{key}:{value}"))
+        query.append(("limit", str(limit)))
+        if cursor:
+            query.append(("page_token", cursor))
+        page = await self._json("GET", "/images", params=query)
+        found = [self._to_prepared(item) for item in page["images"]]
+        if local:
+            found = [i for i in found if all(i.labels.get(k) == v for k, v in local.items())]
+        return ImagePage(images=found, next_cursor=page["next_page_token"])
+
+    async def image_delete(self, image_id: str) -> ImageDeleteResult:
+        # DELETE /images/{id}; a repeat succeeds and an unknown id is not_found there. A machine
+        # started from the image keeps running: Example Cloud removes its files after it ends.
+        await self._req("DELETE", f"/images/{image_id}")
+        return ImageDeleteResult(id=image_id, state="deleted")
 
     async def terminal_open(self, sandbox_id: str, request: TerminalRequest) -> Terminal:
         # POST /machines/{id}/tty starts the program on a pseudo-terminal and returns the path

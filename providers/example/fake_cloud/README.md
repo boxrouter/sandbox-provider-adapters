@@ -64,6 +64,7 @@ and a missing or empty one gets `401`. `GET /healthz` is unauthenticated.
 | `GET /machines/{id}/usage` | → `{cpu, memory_mb, started, ended, as_of}`; `ended` is null while the machine runs and then counts up to `as_of`, the time of the read |
 | `POST /machines/{id}/images` | `{tags, pause}` → `{image_id, machine_id, status, created, cpu, memory_mb, size_bytes, tags}`; saves the machine's files as an image, ready when the call returns; `pause` (default true) freezes the machine meanwhile, `false` lets it run |
 | `POST /machines` with `image_id` | as above, starting from an image's files at its `cpu` and `memory_mb` (unless the call names its own); the new machine has its own `env` and `tags` |
+| `POST /images` | `{pull, env, dir, user, tags}` → the image object, with `machine_id`, `cpu` and `memory_mb` null; builds an image from the registry image that `pull` names by digest (`<ref>@sha256:<hex>`; one already pulled is used as it is), ready when the call returns. `env`, `dir` and `user` become the image's settings, so a machine started from it has that environment, working directory and user; Example Cloud never reads them from the image. Such an image fits a machine of any size, and its entrypoint never runs |
 | `GET /images?tag=<k>:<v>&machine=&page_token=&limit=` | → `{images: [...], next_page_token}`; `tag` may repeat; lists images that are not deleted |
 | `GET /images/{id}` | → the same image object |
 | `DELETE /images/{id}` | → `{status: "deleted"}`; repeating still succeeds, an unknown id is `404`; a deleted image can no longer start a machine |
@@ -93,6 +94,9 @@ matching HTTP status.
   and `tags`: the saved machine's are blanked, because Docker keeps them in the
   image. Deleting an image removes its Docker image as soon as no machine
   uses it; a machine that was started from it keeps running until it ends.
+- A built image (`POST /images`) is the pulled registry image committed with the call's
+  environment, directory and user, under the same tag and labels. Its usage record names no
+  machine.
 
 ## Limits of the fake
 
@@ -105,6 +109,9 @@ matching HTTP status.
   memory.
 - A job's record is kept for ten minutes after it exits; then `log`
   returns `not_found`.
+- `exec`, `jobs` and the directory calls run a small Python helper inside the machine, so a
+  machine needs `python3` in its image. An image built with `POST /images` from a registry
+  image without it starts, but those calls fail on it.
 - There is one account, one region and no TLS; `X-Api-Key` only checks
   presence.
 

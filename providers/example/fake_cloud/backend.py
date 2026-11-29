@@ -10,17 +10,17 @@ under the server's state directory and outlive their container.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import io
 import json
 import queue
 import sqlite3
-import stat as statmod
 import tarfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -272,6 +272,26 @@ def _drain(incoming: queue.Queue[bytes | object]) -> Iterator[bytes]:
         yield item  # type: ignore[misc]
 
 
+def _stat_is_dir(stat: Mapping[str, Any]) -> bool:
+    """Whether a `get_archive` stat is a directory: Docker answers a Go FileMode, whose
+    directory bit is the top bit, not the POSIX layout `stat.S_ISDIR` reads."""
+    return bool(int(stat.get("mode", 0)) & (1 << 31))
+
+
+def _utf8_hold(data: bytes | bytearray) -> int:
+    """Bytes at the end of `data` that are an incomplete UTF-8 character: a page of a live
+    stream must not serve them, or a caller joining pages would see the character twice."""
+    if not data:
+        return 0
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    try:
+        decoder.decode(bytes(data), final=False)
+    except UnicodeDecodeError:
+        return 0  # genuinely invalid bytes decode to U+FFFD; nothing is held back
+    state = decoder.getstate()
+    return len(state[0]) if isinstance(state, tuple) else 0
+
+
 def _untar(chunks: Iterator[bytes]) -> Iterator[bytes]:
     """Yield the content of the first regular member of a tar byte stream."""
     reader = _IterRead(chunks)
@@ -464,9 +484,10 @@ class ExampleCloud:
         source = None
         if image_id is not None:
             source = self._image_row(str(image_id))
-            if "cpu" not in spec:
+            # A built image has no size of its own (0): the machine takes the call's, or the default.
+            if "cpu" not in spec and source["cpu"]:
                 cpu = float(source["cpu"])
-            if "memory_mb" not in spec:
+            if "memory_mb" not in spec and source["memory_mb"]:
                 memory_mb = int(source["memory_mb"])
         if cpu <= 0:
             raise ApiError(400, "invalid_request", "cpu must be positive")
@@ -489,18 +510,25 @@ class ExampleCloud:
         command = ["sleep", str(int(ttl))] if ttl is not None else ["sleep", "infinity"]
         base_image = self.image_id
         environment = dict(env)
-        if source is not None:
-            # A machine made from an image starts from the image's files, not from its
+        entrypoint: list[str] | None = None
+        if source is not None and source["machine_id"]:
+            # A machine made from a saved machine starts from the image's files, not from its
             # configuration: the source machine's environment and labels came along in the
             # image, and Docker can only overwrite them, so they are blanked here.
             base_image = source["docker_id"]
             inherited = self._inherited(base_image)
             labels = {**{key: "" for key in inherited["labels"]}, **labels}
             environment = {**{name: "" for name in inherited["env"]}, **env}
+        elif source is not None:
+            # A built image keeps the settings it was built with (its environment, directory and
+            # user). Its own entrypoint never runs: the machine's process is always `sleep`.
+            base_image = source["docker_id"]
+            entrypoint = []
         try:
             native = self.client.containers.create(
                 base_image,
                 command,
+                entrypoint=entrypoint,
                 name=f"ec-{machine_id}",
                 environment=environment,
                 labels=labels,
@@ -556,16 +584,80 @@ class ExampleCloud:
 
     @staticmethod
     def _describe_image(row: sqlite3.Row) -> dict[str, Any]:
+        built = not row["machine_id"]  # a built image was made from a registry image, not a machine
         return {
             "image_id": row["image_id"],
-            "machine_id": row["machine_id"],
+            "machine_id": None if built else row["machine_id"],
             "status": "ready",
             "created": row["created"],
-            "cpu": row["cpu"],
-            "memory_mb": row["memory_mb"],
+            "cpu": None if built else row["cpu"],
+            "memory_mb": None if built else row["memory_mb"],
             "size_bytes": row["size_bytes"],
             "tags": json.loads(row["tags_json"]),
         }
+
+    def build_image(self, spec: dict[str, Any]) -> dict[str, Any]:
+        """Make an image from a registry image named by digest (`pull`), with the environment,
+        directory and user that the call gives: Example Cloud never reads them from the image. The
+        image is ready when this returns and fits a machine of any size."""
+        ref = spec.get("pull")
+        if not isinstance(ref, str) or "@sha256:" not in ref:
+            raise ApiError(400, "invalid_request", "pull must name a registry image by digest")
+        env = spec.get("env") or {}
+        if not isinstance(env, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in env.items()
+        ):
+            raise ApiError(400, "invalid_request", "env must map strings to strings")
+        directory, user = spec.get("dir"), spec.get("user")
+        if not all(value is None or isinstance(value, str) for value in (directory, user)):
+            raise ApiError(400, "invalid_request", "dir and user must be strings")
+        tags = spec.get("tags") or {}
+        image_id = "i-" + uuid.uuid4().hex[:16]
+        labels = {IMAGE_LABEL: "1", "example.owner": self.owner, "example.image_id": image_id}
+        try:
+            # An image already pulled is used as it is: its digest fixes what it holds.
+            try:
+                pulled = self.client.images.get(ref)
+            except ImageNotFound:
+                pulled = self.client.images.pull(ref)
+            # A container that never starts carries the settings into `docker commit`.
+            holder = self.client.containers.create(pulled.id, ["true"], labels=labels)
+            try:
+                holder.commit(
+                    repository=IMAGE_REPOSITORY,
+                    tag=image_id,
+                    conf={
+                        "Labels": labels,
+                        "Env": [f"{key}={value}" for key, value in env.items()],
+                        "WorkingDir": directory or "",
+                        "User": user or "",
+                    },
+                )
+            finally:
+                holder.remove(force=True)
+            image = self.client.images.get(f"{IMAGE_REPOSITORY}:{image_id}")
+        except (ImageNotFound, NotFound):
+            raise ApiError(400, "invalid_request", f"cannot pull {ref}") from None
+        except APIError as exc:
+            if exc.status_code is not None and 400 <= exc.status_code < 500:
+                raise ApiError(400, "invalid_request", f"cannot pull {ref}") from None
+            raise ApiError(502, "provider_error", f"could not build the image: {exc}") from exc
+        with self._connect() as con:
+            con.execute(
+                "INSERT INTO images VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)",
+                (
+                    image_id,
+                    self.owner,
+                    "",
+                    image.id,
+                    0,
+                    0,
+                    int(image.attrs["Size"]),
+                    json.dumps(tags, sort_keys=True),
+                    _now(),
+                ),
+            )
+        return self._describe_image(self._image_row(image_id))
 
     def create_image(self, machine_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         """Save a machine's filesystem as an image with `docker commit`. The image is ready when
@@ -683,7 +775,7 @@ class ExampleCloud:
         if row is None:
             raise ApiError(404, "not_found", f"unknown image {image_id}")
         return {
-            "machine_id": row["machine_id"],
+            "machine_id": row["machine_id"] or None,
             "records": [
                 {"size_bytes": row["size_bytes"], "from": row["created"], "until": row["deleted"]}
             ],
@@ -751,7 +843,7 @@ class ExampleCloud:
                 native.id,
                 ["python3", "-c", _SUPERVISOR, spec],
                 environment=env,
-                workdir=cwd or "/",
+                workdir=cwd,
                 stdin=False,
                 tty=False,
             )["Id"]
@@ -817,7 +909,7 @@ class ExampleCloud:
             if _removing(exc):
                 raise ApiError(404, "not_found", f"unknown machine {machine_id}") from None
             raise
-        if statmod.S_ISDIR(int(stat.get("mode", 0))):
+        if _stat_is_dir(stat):
             raise ApiError(400, "invalid_request", f"{path} is a directory")
         return int(stat.get("size", 0))
 
@@ -831,7 +923,7 @@ class ExampleCloud:
             if _removing(exc):
                 raise ApiError(404, "not_found", f"unknown machine {machine_id}") from None
             raise
-        if statmod.S_ISDIR(int(stat.get("mode", 0))):
+        if _stat_is_dir(stat):
             close = getattr(chunks, "close", None)
             if close is not None:
                 close()
@@ -847,6 +939,16 @@ class ExampleCloud:
         name = destination.name
         if not name:
             raise ApiError(400, "invalid_request", f"bad file path: {path}")
+        try:
+            _, stat = native.get_archive(path)
+            if _stat_is_dir(stat):
+                raise ApiError(400, "invalid_request", f"{path} is a directory")
+        except NotFound:
+            pass  # the file is not there yet: the write creates it
+        except APIError as exc:
+            if _removing(exc):
+                raise ApiError(404, "not_found", f"unknown machine {machine_id}") from None
+            raise ApiError(502, "provider_error", f"write failed: {exc}") from exc
 
         def tar_stream() -> Iterator[bytes]:
             out: queue.Queue[bytes | Exception | None] = queue.Queue(maxsize=32)
@@ -910,7 +1012,7 @@ class ExampleCloud:
                 native.id,
                 cmd,
                 environment=env,
-                workdir=cwd or "/",
+                workdir=cwd,
                 stdin=False,
                 tty=False,
             )["Id"]
@@ -997,15 +1099,29 @@ class ExampleCloud:
 
         def collect() -> dict[str, Any]:
             with job.cond:
-                job.cond.wait_for(lambda: job.done or job.has_new(out_pos, err_pos), wait_s)
+
+                def ready() -> bool:
+                    # The tail of a live stream can cut a multi-byte UTF-8 character; those
+                    # bytes are not served yet, so they do not count as new for the waiter.
+                    if job.done:
+                        return True
+                    out_hold = _utf8_hold(job.out[max(out_pos - job.out_start, 0) :])
+                    err_hold = _utf8_hold(job.err[max(err_pos - job.err_start, 0) :])
+                    return (
+                        job.out_start + len(job.out) - out_hold > out_pos
+                        or job.err_start + len(job.err) - err_hold > err_pos
+                    )
+
+                job.cond.wait_for(ready, wait_s)
                 out_from = max(out_pos - job.out_start, 0)
                 err_from = max(err_pos - job.err_start, 0)
-                out_data = bytes(job.out[out_from:])
-                err_data = bytes(job.err[err_from:])
+                out_hold = 0 if job.done else _utf8_hold(job.out[out_from:])
+                err_hold = 0 if job.done else _utf8_hold(job.err[err_from:])
+                out_end, err_end = len(job.out) - out_hold, len(job.err) - err_hold
                 return {
-                    "out": out_data.decode("utf-8", "replace"),
-                    "err": err_data.decode("utf-8", "replace"),
-                    "offset": f"{job.out_start + len(job.out)}.{job.err_start + len(job.err)}",
+                    "out": bytes(job.out[out_from:out_end]).decode("utf-8", "replace"),
+                    "err": bytes(job.err[err_from:err_end]).decode("utf-8", "replace"),
+                    "offset": f"{job.out_start + out_end}.{job.err_start + err_end}",
                     "done": job.done,
                     "code": job.code,
                 }
@@ -1038,7 +1154,7 @@ class ExampleCloud:
                 native.id,
                 argv,
                 environment={**env, "TERM": term},
-                workdir=cwd or "/",
+                workdir=cwd,
                 stdin=True,
                 tty=True,
             )["Id"]

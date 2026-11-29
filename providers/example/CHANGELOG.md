@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0
+
+- States SPS 1.2 and offers prepared images on its Linux class: `image.prepare`, `image.get`,
+  `image.list` and `image.delete` over Example Cloud's new `POST /images` (an OCI image pulled at
+  the caller's digest, with the caller's environment, directory and user), `custom_images`
+  `{source: oci, prepared: true}` and `limits.image_context_bytes`; a create that names
+  `{"provider_artifact": "<id>"}` starts from it. Ported from the SPS template.
+- A 2 vCPU / 4096 MiB size, so a create at BoxRouter's size-less default is served.
+
 ## 0.3.7
 
 - Wording only: the README, docstrings and package description say "SPS" without a version number. No code change.

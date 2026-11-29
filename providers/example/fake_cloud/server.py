@@ -300,6 +300,10 @@ async def _handle_images(
     send: Any,
 ) -> None:
     if len(segments) == 1:
+        if method == "POST":
+            body = await _json_body(receive)
+            await _send_json(send, 201, await asyncio.to_thread(cloud.build_image, body))
+            return
         if method != "GET":
             raise ApiError(405, "invalid_request", "method not allowed")
         tags = _tags(query.get("tag", []))

@@ -13,7 +13,7 @@ import urllib.parse
 from typing import Any
 
 import pytest
-from conftest import call, call_json
+from conftest import IMAGE, call, call_json
 from websockets.exceptions import InvalidStatus
 from websockets.sync.client import ClientConnection, connect
 
@@ -577,3 +577,42 @@ def test_tty_ends_its_program_when_the_connection_closes(server: Any, machine: s
         },
     )
     assert result["out"] == "gone\n"
+
+
+def test_a_built_image_starts_machines_with_the_settings_it_was_built_with(server: Any) -> None:
+    # The base image is already pulled (the `image` fixture), so the build reaches no registry.
+    body = {
+        "pull": IMAGE.replace("python:3.13-slim@", "docker.io/library/python@"),
+        "env": {"PATH": "/usr/local/bin:/usr/bin:/bin", "MODE": "built"},
+        "dir": "/tmp",
+        "user": "65534",
+        "tags": {"suite": "built"},
+    }
+    status, image = call_json(server.port, "POST", "/images", body=body)
+    assert status == 201, image
+    assert image["status"] == "ready" and image["machine_id"] is None
+    assert (image["cpu"], image["memory_mb"]) == (None, None) and image["size_bytes"] > 0
+    machine_id = None
+    try:
+        status, made = call_json(
+            server.port,
+            "POST",
+            "/machines",
+            body={"image_id": image["image_id"], "ttl_seconds": 600},
+        )
+        assert status == 201, made
+        machine_id = made["machine_id"]
+        result = _exec(server.port, machine_id, "id -u; pwd; echo $MODE")
+        assert result["out"].split() == ["65534", "/tmp", "built"]
+        status, usage = call_json(server.port, "GET", f"/images/{image['image_id']}/usage")
+        assert status == 200 and usage["machine_id"] is None
+    finally:
+        if machine_id is not None:
+            call(server.port, "DELETE", f"/machines/{machine_id}")
+        assert call(server.port, "DELETE", f"/images/{image['image_id']}")[0] == 200
+
+
+def test_a_build_names_its_image_by_digest(server: Any) -> None:
+    for pull in (None, "python:3.13-slim", 7):
+        status, _ = call(server.port, "POST", "/images", body={"pull": pull})
+        assert status == 400, pull

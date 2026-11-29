@@ -10,9 +10,12 @@ shaped like the standard, so `src/sps_provider_example/__init__.py` shows a real
 translation: a comment above each method names the Example Cloud call it maps.
 It also implements two optional sections: the directory operations and a terminal
 (`terminal_open`, over Example Cloud's own WebSocket), and claims both in discovery.
-It does not claim three additions that a provider with the means may add: running as a named
-user (`user_selection`), exact output bytes (`run.base64`) and prepared images (`image.prepare`
-and its three companions); `docs/implement.md` says how.
+It also offers prepared images (`image.prepare`, `image.get`, `image.list` and `image.delete`,
+from a public OCI image), which SPS requires of every Linux class: BoxRouter runs its own standard
+image on every provider ([Custom Images Are Required](https://boxrouter.ai/docs/providers/standard-image)).
+Its sizes include 2 vCPU and 4 GiB, the size BoxRouter asks for when a create names none. It does
+not claim two additions that a provider with the means may add: running as a named user
+(`user_selection`) and exact output bytes (`run.base64`); `docs/implement.md` says how.
 
 To ship a real provider, copy this directory and rename its Python package and distribution
 in `pyproject.toml`. Set the provider entry-point key there and `provider_id` in
@@ -64,6 +67,27 @@ $ uv run --group tools sandbox-provider-spec test example \
     --credential api_key=EXAMPLE_API_KEY --credential endpoint=EXAMPLE_ENDPOINT --test snapshots.
 $ docker images --filter label=example.snapshot=1 -q | wc -l
 0
+```
+
+## Prepared images
+
+A prepared image is an Example Cloud image built with `POST /images`: Example Cloud pulls the
+public OCI image at the digest the caller gives and applies the environment, directory and user
+that the caller resolved, never reading them from the image. Discovery claims `custom_images`
+`{source: oci, prepared: true}` and states `limits.image_context_bytes`. A `create` that names
+`{"provider_artifact": "<id>"}` starts a machine from the image, at any size. Example Cloud does not
+charge for images, so the template lists no `image.cost`. Prepared images carry the tag
+`sps.kind=prepared`, which keeps them apart from snapshots.
+
+Example Cloud runs `exec` through a small Python helper inside the machine, so the image the tester
+prepares must contain `python3`. Name one, with a word from its `/etc/os-release`:
+
+```console
+$ export EXAMPLE_API_KEY=dev EXAMPLE_ENDPOINT=http://127.0.0.1:18080
+$ uv run --group tools sandbox-provider-spec test example \
+    --credential api_key=EXAMPLE_API_KEY --credential endpoint=EXAMPLE_ENDPOINT \
+    --fixture oci_image=docker.io/library/python@sha256:70729b46c69b4f1e97c4822c1af3df53a1476cf5ddc6c087c0c10bc3a5678c2f \
+    --fixture image_marker=Debian --test images.v1. --test custom_images.
 ```
 
 ## Run the tester
