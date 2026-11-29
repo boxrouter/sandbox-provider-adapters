@@ -47,8 +47,9 @@ def newest_wheel(releases: list[dict]) -> tuple[str, str, str]:
         if len(wheels) != 1 or "SHA256SUMS" not in assets:
             continue
         key = tuple(int(part) for part in match.groups())
+        version = ".".join(match.groups())
         if best is None or key > best[0]:
-            best = (key, wheels[0], assets[wheels[0]], assets["SHA256SUMS"])
+            best = (key, version, assets[wheels[0]], assets["SHA256SUMS"])
     if best is None:
         sys.exit("no vX.Y.Z release of the spec repository carries a wheel")
     _, version, wheel_url, sums_url = best
