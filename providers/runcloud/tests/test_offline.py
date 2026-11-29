@@ -159,7 +159,8 @@ class FakeRunCloud:
         row = self.images.get(rest[0])
         if row is None:
             gone = self.tombstones.get(rest[0])
-            if request.method == "DELETE" and gone is not None:
+            asks = request.headers.get("x-run-cloud-tombstone") == "1"
+            if request.method == "DELETE" and gone is not None and asks:
                 return httpx.Response(410, json={**gone, "state": "deleted"})
             return httpx.Response(404, json={"error": "Not found"})
         if request.method == "DELETE":

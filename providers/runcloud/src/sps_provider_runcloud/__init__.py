@@ -1182,12 +1182,15 @@ class RuncloudProvider(Provider):
         # DELETE removes the registration, so a create that names the image is `not_found`. A
         # sandbox started from it keeps running. Only a registration the adapter made is an image:
         # any other id is `not_found`. run.cloud answers a repeated delete with 410 and what the
-        # registration held, so a repeat of the adapter's own delete is a success.
+        # registration held (when asked with `X-Run-Cloud-Tombstone`), so a repeat of the adapter's
+        # own delete is a success.
         path = f"{IMAGES}/{quote(image_id, safe='')}"
         resp = await self._req("GET", path, ok=(404,))
         if resp.status_code == 200 and _image_meta(resp.json()) is None:
             raise SpsError("not_found", f"No prepared image {image_id}")
-        resp = await self._req("DELETE", path, ok=(404, 410))
+        resp = await self._req(
+            "DELETE", path, ok=(404, 410), headers={"X-Run-Cloud-Tombstone": "1"}
+        )
         if resp.status_code == 404 or (
             resp.status_code == 410 and _image_meta(resp.json()) is None
         ):
