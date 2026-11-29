@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- Vendor the SPS 0.7.6 wheel (the newest release, replacing 0.5.205; its SHA-256 matches the release's `SHA256SUMS`); `uv.lock` follows. Written by `scripts/refresh_example_spec.py`.
+
 ## 0.4.0
 
 - States SPS 1.2 and offers prepared images on its Linux class: `image.prepare`, `image.get`,
