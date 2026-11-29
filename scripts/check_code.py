@@ -1,4 +1,4 @@
-"""BoxRouter's hosting rules for the source of an adapter that runs in BoxRouter's service.
+"""BoxRouter's hosting rules for an adapter that runs in BoxRouter's service.
 
 `check_code.py <id> ...` checks `providers/<id>/src/**/*.py`, `check_code.py --changed --base <ref>`
 checks every provider folder that HEAD changes since the merge base with `<ref>`, and
@@ -6,9 +6,12 @@ checks every provider folder that HEAD changes since the merge base with `<ref>`
 `ast` and never imports or runs it. It prints one line per failure,
 `<id>: <path>:<line>: <rule>: <detail>`, and exits 1 on any failure.
 
-The rules are `import`, `builtin`, `introspection`, `network`, `process`, `import_time` and `host`
-(REVIEW.md items 2-4). They refuse what an adapter has no reason to write; they are not a sandbox,
-and review still reads for what a static check cannot see.
+It also reads the folder's `pyproject.toml` and file names, so that building the wheel and starting
+the service run nothing but the reviewed source.
+
+The rules are `import`, `builtin`, `introspection`, `network`, `process`, `import_time`, `host` and
+`build` (REVIEW.md items 2-4). They refuse what an adapter has no reason to write; they are not a
+sandbox, and review still reads for what a static check cannot see.
 """
 
 import argparse
@@ -16,15 +19,18 @@ import ast
 import importlib
 import importlib.util
 import inspect
+import os
 import re
 import subprocess
 import sys
+import tomllib
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml
-from check_provider import changed_paths, cloud_owned
+from check_provider import SPEC_SOURCE, changed_paths, cloud_owned
 
 # -- rule 1, import --------------------------------------------------------------------------
 
@@ -47,7 +53,7 @@ SPS_FUNCTIONS = frozenset(
 )
 SPS_REFUSED = frozenset({"HttpProvider", "serve"})
 # Importable files that `ast` cannot read.
-BINARY_SUFFIXES = frozenset(".so .pyd .pyc .pyo .pyw .pth .dll .dylib .zip .egg .whl .pyz".split())
+BINARY_SUFFIXES = frozenset(".so .pyd .pyc .pyo .pyw .dll .dylib .zip .egg .whl .pyz".split())
 # Names that reach the machine through a module that is allowed (`uuid.os.environ`). Refused as an
 # attribute or an imported name on anything.
 REFUSED_REACH = frozenset(
@@ -150,6 +156,22 @@ SCHEMES = ("http://", "https://", "ws://", "wss://")
 # to it, so listing its host in `api_domains` would only widen what the transport may reach.
 PROVIDER_INFO = f"{SPS_V1}.ProviderInfo"
 DOCS_ARGUMENT, DOCS_KEYWORD = 2, "docs_url"
+
+# -- rule 8, build ----------------------------------------------------------------------------
+
+BUILD_SYSTEM = {"requires": ["hatchling==1.32.4"], "build-backend": "hatchling.build"}
+ENTRY_POINT_GROUP = "sandbox_provider_spec.providers"
+# Files that a build reads beside `pyproject.toml`, and what each of them can do.
+BUILD_FILES = {
+    "hatch_build.py": "a build hook",
+    "setup.py": "a build script",
+    "hatch.toml": "overrides [tool.hatch]",
+    "uv.toml": "configures the build",
+    ".python-version": "can name a program that the build runs",
+    ".python-versions": "can name a program that the build runs",
+}
+# What local tools leave in a folder; a file there counts only when git tracks it.
+LOCAL_DIRECTORIES = frozenset(".venv __pycache__ .pytest_cache .ruff_cache .mypy_cache".split())
 
 _MISSING = object()
 
@@ -655,9 +677,103 @@ def _calls_evaluated(node: ast.AST | None):
 # -- folders ------------------------------------------------------------------------------------
 
 
+def check_pyproject(pyproject: dict, provider: str, package: str) -> list[str]:
+    """What in `pyproject.toml` would run or ship something other than the package's source."""
+    failures = []
+    if pyproject.get("build-system") != BUILD_SYSTEM:
+        requires, backend = BUILD_SYSTEM["requires"], BUILD_SYSTEM["build-backend"]
+        failures.append(
+            f"[build-system] must be exactly requires = {requires} and build-backend = {backend!r}"
+        )
+    project = pyproject.get("project", {})
+    for key in ("scripts", "gui-scripts", "dynamic"):
+        if key in project:
+            failures.append(f"project.{key} is not allowed")
+    if project.get("readme", "README.md") != "README.md":
+        failures.append("project.readme must be 'README.md'")
+    points = project.get("entry-points", {})
+    for group in sorted(points.keys() - {ENTRY_POINT_GROUP}):
+        failures.append(f"entry-point group {group} is not allowed")
+    entries = points.get(ENTRY_POINT_GROUP, {})
+    target = re.compile(rf"{package}:[A-Za-z_]\w*")
+    if list(entries) != [provider] or not target.fullmatch(str(entries.get(provider))):
+        failures.append(f'{ENTRY_POINT_GROUP} must hold one entry, {provider} = "{package}:<Name>"')
+    tool = pyproject.get("tool", {})
+    packages = [f"src/{package}"]
+    hatch = tool.get("hatch", {})
+    allowed = {"build": {"targets": {"wheel": {"packages": packages}}}}
+    failures += _only(hatch, allowed, "tool.hatch")
+    if "wheel" not in hatch.get("build", {}).get("targets", {}):
+        failures.append(f"tool.hatch.build.targets.wheel.packages must be {packages}")
+    # `tool.uv` can replace the build backend or add to what the build installs.
+    uv = tool.get("uv", {})
+    for key in sorted(uv.keys() - {"sources"}):
+        failures.append(f"tool.uv.{key} is not allowed")
+    for name, source in sorted(uv.get("sources", {}).items()):
+        vendored = (
+            name == "sandbox-provider-spec"
+            and isinstance(source, dict)
+            and list(source) == ["path"]
+            and SPEC_SOURCE.match(str(source["path"]))
+        )
+        if not vendored:
+            failures.append(f"tool.uv.sources.{name} is not the vendored spec wheel")
+    return failures
+
+
+def _only(found: object, allowed: object, where: str) -> list[str]:
+    """Hold the table `found` to the keys of `allowed`, and its values to the allowed values."""
+    if not isinstance(allowed, dict):
+        return [] if found == allowed else [f"{where} must be {allowed}"]
+    if not isinstance(found, dict):
+        return [f"{where} must be a table"]
+    failures = []
+    for key, value in sorted(found.items()):
+        if key in allowed:
+            failures += _only(value, allowed[key], f"{where}.{key}")
+        else:
+            failures.append(f"{where}.{key} is not allowed")
+    if where.endswith(".wheel") and "packages" not in found:
+        failures.append(f"{where}.packages must be {allowed['packages']}")
+    return failures
+
+
+def check_build(
+    folder: Path, provider: str, package: str, tracked: set[Path], relative: Callable[[Path], str]
+) -> set[tuple[str, int, str, str]]:
+    """Rule `build`, over the whole provider folder."""
+    failures: set[tuple[str, int, str, str]] = set()
+
+    def fail(path: Path, detail: str) -> None:
+        failures.add((relative(path), 1, "build", detail))
+
+    manifest = folder / "pyproject.toml"
+    try:
+        pyproject = tomllib.loads(manifest.read_text())
+        details = check_pyproject(pyproject, provider, package)
+    except (OSError, ValueError, AttributeError, TypeError) as error:
+        details = [f"pyproject.toml cannot be read: {error}"]
+    for detail in details:
+        fail(manifest, detail)
+    for directory, subdirectories, files in os.walk(folder):
+        for name in [*subdirectories, *files]:
+            path = Path(directory) / name
+            local = LOCAL_DIRECTORIES & set(path.relative_to(folder).parts[:-1])
+            if local and path not in tracked:
+                continue
+            if path.is_symlink():
+                if name not in LOCAL_DIRECTORIES or path in tracked:
+                    fail(path, "a symbolic link in the provider folder")
+            elif path.suffix.lower() == ".pth":
+                fail(path, "a .pth file runs code when Python starts")
+            elif name.lower() in BUILD_FILES:
+                fail(path, f"{name.lower()}: {BUILD_FILES[name.lower()]}")
+    return failures
+
+
 def _tracked(folder: Path) -> set[Path]:
     result = subprocess.run(
-        ["git", "-C", str(folder), "ls-files", "-z", "--", "src"],
+        ["git", "-C", str(folder), "ls-files", "-z"],
         capture_output=True,
         text=True,
         check=False,
@@ -731,6 +847,7 @@ def check_folder(
         failures.add((relative(source), 1, "import", "no Python source under src"))
     for module in adapter.modules.values():
         adapter.check_module(module)
+    failures |= check_build(folder, provider, package, tracked, relative)
     lines = [f"{provider}: {p}:{n}: {rule}: {detail}" for p, n, rule, detail in sorted(failures)]
     return lines, count
 

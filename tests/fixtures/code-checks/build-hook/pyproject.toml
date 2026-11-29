@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: BoxRouter, Inc.
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+
+[build-system]
+requires = ["hatchling==1.32.4"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sps-provider-fx"
+version = "0.1.0"
+dependencies = ["sandbox-provider-spec", "httpx"]
+
+[project.entry-points."sandbox_provider_spec.providers"]
+fx = "sps_provider_fx:FxProvider"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sps_provider_fx"]
+
+[tool.hatch.build.hooks.custom]
+path = "tools/hook.py"

@@ -6,11 +6,11 @@
    sockets and direct DNS access.
 
    BoxRouter imports a reviewed adapter into its own service process, so review of items 2-4 is its
-   isolation. `checks.yml` runs `scripts/check_code.py` on the source under `src/` of each changed
-   provider (rules `import`, `builtin`, `introspection`, `network`, `process`, `import_time` and
-   `host`). Do not merge a pull request that fails it, and review a change that loosens it as a
-   change of its own. It reads the source without running it, so each item says what it enforces
-   and what review still reads for.
+   isolation. `checks.yml` runs `scripts/check_code.py` on each changed provider (rules `import`,
+   `builtin`, `introspection`, `network`, `process`, `import_time` and `host` on the source under
+   `src/`, and `build` on the folder). Do not merge a pull request that fails it, and review a
+   change that loosens it as a change of its own. It reads the source without running it, so each
+   item says what it enforces and what review still reads for.
 
    - Enforced: a string that starts with `http://`, `https://`, `ws://` or `wss://` names a listed
      host (a host written with a `{` placeholder, a bare scheme and `ProviderInfo`'s documentation
@@ -36,9 +36,12 @@
      source files of the package are under `src/`; module and class bodies hold only imports,
      definitions and assignments, whose calls are to a short list or to the package's own
      functions.
-   - Review: what the package's own functions do when they are called at import; files and
-     settings that a library reads on its own (for example a `verify=` path); and the build
-     configuration in `pyproject.toml`, which must put into the wheel nothing but `src/`.
+   - Enforced (`build`): the pinned `hatchling` backend with no hooks; a wheel of the package's
+     directory and nothing else; one entry point, in the standard's group, into the package; no
+     scripts, dynamic metadata or other `tool.uv` setting than the vendored spec wheel; and no
+     build script, override file, interpreter file, `.pth` file or symbolic link in the folder.
+   - Review: what the package's own functions do when they are called at import; and files and
+     settings that a library reads on its own (for example a `verify=` path).
 5. Check credential handling. The token must never be logged, stored or sent to a host other than
    the provider's.
 6. If `pyproject.toml` or `uv.lock` changed, list the changed and newly added packages in the

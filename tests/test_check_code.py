@@ -70,6 +70,106 @@ def test_fixture(case: str, failures: list[str]) -> None:
     assert check(FIXTURES / case) == [f"{PREFIX}:{line}" for line in failures]
 
 
+@pytest.mark.parametrize(
+    ("case", "failure"),
+    [
+        ("build-hook", "pyproject.toml:1: build: tool.hatch.build.hooks is not allowed"),
+        ("entry-point-group", "pyproject.toml:1: build: entry-point group pytest11 is not allowed"),
+        ("pth-file", "fx.pth:1: build: a .pth file runs code when Python starts"),
+    ],
+)
+def test_build_fixture(case: str, failure: str) -> None:
+    assert check(FIXTURES / case) == [f"fx: {failure}"]
+
+
+WHEEL = 'packages = ["src/sps_provider_fx"]'
+ENTRY = 'fx = "sps_provider_fx:FxProvider"'
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('"hatchling==1.32.4"', '"hatchling"'),
+        ('"hatchling==1.32.4"', '"hatchling==1.32.4", "evil"'),
+        ('"hatchling.build"', '"hatchling.build"\nbackend-path = ["."]'),
+        (WHEEL, 'packages = ["src/sps_provider_fx", "src/other"]'),
+        (WHEEL, f'{WHEEL}\n[tool.hatch.build.targets.wheel.force-include]\n"a" = "b"'),
+        (WHEEL, f"{WHEEL}\n[tool.hatch.build.targets.wheel.shared-data]\n"),
+        (WHEEL, f"{WHEEL}\n[tool.hatch.build.targets.wheel.hooks.custom]\n"),
+        (WHEEL, f"{WHEEL}\n[tool.hatch.build.targets.sdist]\n"),
+        (WHEEL, f"{WHEEL}\n[tool.hatch.metadata.hooks.custom]\n"),
+        (WHEEL, f'{WHEEL}\n[tool.hatch.version]\nsource = "code"\npath = "v.py"'),
+        (f"[tool.hatch.build.targets.wheel]\n{WHEEL}", ""),
+        (ENTRY, 'fx = "os:system"'),
+        (ENTRY, 'other = "sps_provider_fx:FxProvider"'),
+        (ENTRY, f'{ENTRY}\ntwo = "sps_provider_fx:FxProvider"'),
+        ('version = "0.1.0"', 'version = "0.1.0"\nscripts = {x = "sps_provider_fx:x"}'),
+        ('version = "0.1.0"', 'version = "0.1.0"\ngui-scripts = {x = "sps_provider_fx:x"}'),
+        ('version = "0.1.0"', 'dynamic = ["version"]'),
+        ('version = "0.1.0"', 'version = "0.1.0"\nreadme = "/proc/self/environ"'),
+        (WHEEL, f'{WHEEL}\n[tool.uv.sources]\nhatchling = {{path = "fake"}}'),
+        (WHEEL, f'{WHEEL}\n[tool.uv.sources]\nsandbox-provider-spec = {{path = "fake"}}'),
+        (WHEEL, f'{WHEEL}\n[tool.uv.extra-build-dependencies]\nsps-provider-fx = ["evil"]'),
+        (WHEEL, f'{WHEEL}\n[[tool.uv.index]]\nurl = "https://api.fx.test"'),
+        ("[build-system]", "[build-system"),
+    ],
+)
+def test_pyproject_that_would_build_or_start_something_else(
+    tmp_path: Path, old: str, new: str
+) -> None:
+    folder = adapter(tmp_path, "")
+    manifest = folder / "pyproject.toml"
+    text = manifest.read_text()
+    assert old in text
+    manifest.write_text(text.replace(old, new))
+    assert rules(check(folder)) == {"build"}
+
+
+def test_the_vendored_spec_wheel_is_an_allowed_source(tmp_path: Path) -> None:
+    folder = adapter(tmp_path, "")
+    with (folder / "pyproject.toml").open("a") as manifest:
+        manifest.write(
+            "\n[tool.uv.sources]\nsandbox-provider-spec = "
+            '{path = "vendor/sandbox_provider_spec-0.5.86-py3-none-any.whl"}\n'
+        )
+    assert check(folder) == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "hatch_build.py",
+        "tools/setup.py",
+        "hatch.toml",
+        "uv.toml",
+        ".python-version",
+        "tests/deep/x.PTH",
+    ],
+)
+def test_file_a_build_or_a_start_would_run(tmp_path: Path, name: str) -> None:
+    folder = adapter(tmp_path, "")
+    (folder / name).parent.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text("")
+    assert [line.split(": ")[1:3] for line in check(folder)] == [[f"{name}:1", "build"]]
+
+
+def test_symbolic_link_in_the_folder(tmp_path: Path) -> None:
+    folder = adapter(tmp_path, "")
+    (folder / "README.md").symlink_to("/proc/self/environ")
+    assert check(folder) == ["fx: README.md:1: build: a symbolic link in the provider folder"]
+
+
+def test_local_environment_counts_only_when_git_tracks_it(repo: Repo) -> None:
+    folder = repo.root / "providers/fx"
+    shutil.copytree(FIXTURES / "clean", folder)
+    repo.write("providers/fx/.venv/lib/site.pth", "")
+    assert check(folder) == []
+    repo.git("add", "-f", "providers/fx/.venv/lib/site.pth")
+    assert check(folder) == [
+        "fx: .venv/lib/site.pth:1: build: a .pth file runs code when Python starts"
+    ]
+
+
 def body(imports: str, line: str) -> str:
     return f"{imports}\n\nasync def f(x, t):\n    {line}\n"
 
@@ -198,6 +298,7 @@ def test_only_source_of_the_package_may_be_under_src(tmp_path: Path) -> None:
     (cache / "left_by_a_test_run.pyc").write_bytes(b"")
     assert check(folder) == [
         "fx: src/helper.py:1: import: source outside the package sps_provider_fx",
+        "fx: src/sps_provider_fx/linked.py:1: build: a symbolic link in the provider folder",
         "fx: src/sps_provider_fx/linked.py:1: import: a symbolic link under src",
         "fx: src/sps_provider_fx/native.so:1: import: an importable file that is not source",
     ]
@@ -229,7 +330,7 @@ def test_cli_changed_folders_skips_the_ones_published_from_boxrouter(repo: Repo)
     repo.git("add", "-A")
     repo.git("commit", "-q", "-m", "owned")
     repo.git("switch", "-q", "-c", "pr")
-    shutil.copytree(FIXTURES / "unlisted-host" / "src", repo.root / "providers/fx/src")
+    shutil.copytree(FIXTURES / "unlisted-host", repo.root / "providers/fx")
     repo.write("providers/theirs/src/sps_provider_theirs/__init__.py", "import os\n")
     repo.git("add", "-A")
     repo.git("commit", "-q", "-m", "change")
