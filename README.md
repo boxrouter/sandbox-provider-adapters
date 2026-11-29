@@ -1,14 +1,20 @@
 # Sandbox provider adapters
 
 > [!NOTE]
-> **Sandbox providers are invited to contribute.** If you run a sandbox service, apply at <https://boxrouter.ai/providers>. We can write the adapter over your public API, or you can add one, or register your own SPS 1.1 server endpoint. [CONTRIBUTING.md](CONTRIBUTING.md) lists the steps from application to going live.
+> **Sandbox providers are invited to contribute.** If you run a sandbox service, apply at <https://boxrouter.ai/providers> and choose how you integrate:
+>
+> 1. **Host it yourself (preferred).** Serve SPS 1.1 from your own server and register its URL. This is the fastest to review, because there is no adapter code to read.
+> 2. **Write an adapter and we host it.** If you cannot run a server, add an adapter to this repository. After we review and merge it, BoxRouter runs it.
+> 3. **Ask us, if your API is public.** We write it for you. This usually takes longer, because we fit it in around other work.
+>
+> [CONTRIBUTING.md](CONTRIBUTING.md) lists the steps from application to going live.
 
 This repository holds contributed provider integrations for the [Sandbox Provider Spec](https://github.com/boxrouter/sandbox-provider-spec) (SPS). SPS defines the standard interface (Provider API 1.1) and capability declarations for code execution sandboxes; this repository packages the provider implementations and releases them for tools and consumers that speak SPS.
 
 Each provider has one folder under `providers/` in one of two forms:
 
-- **An adapter:** a Python package that implements the SPS 1.1 operations over the provider's own API.
-- **An endpoint:** an `endpoint.yaml` file that points to an SPS 1.1 HTTP server that the provider runs itself.
+- **An endpoint (preferred):** an `endpoint.yaml` file that points to an SPS 1.1 HTTP server that the provider runs itself.
+- **An adapter:** a Python package that implements the SPS 1.1 operations over the provider's own API, which BoxRouter runs.
 
 Every merge that changes a provider folder cuts a release containing the built Python wheels, the locked dependency requirements, and a combined `declarations.json` file for all providers.
 

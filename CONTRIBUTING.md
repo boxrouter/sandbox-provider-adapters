@@ -2,15 +2,21 @@
 
 ## How a provider goes live
 
-1. **Apply.** Send the form at <https://boxrouter.ai/providers>. Say whether you or we build the adapter, and give the work email of the person who saves your test account. We reply by email.
-2. **Build the adapter.** If your API is public, we can write the adapter for you. Otherwise you write it, either as an adapter in this repository or as your own API that speaks SPS, and run the tester until it passes.
-3. **Register.** A pull request to this repository adds `providers/<provider_id>/`: your adapter (or, for your own API, its base URL) and your brand files. You open it, or we do when we wrote the adapter. BoxRouter reviews the code and its safety, then merges it.
+1. **Apply.** Send the form at <https://boxrouter.ai/providers>. Say which option in step 2 you want, and give the work email of the person who saves your test account. We reply by email.
+2. **Choose who hosts it.** In the first two options, you run the tester until it passes.
+   - **Host it yourself (preferred).** Serve SPS from your own server and [register its URL](#add-a-native-endpoint). This is the fastest to review, because there is no adapter code to read.
+   - **Write an adapter and we host it.** If you cannot run a server, [add an adapter](#add-a-provider) to this repository. After we review and merge it, BoxRouter runs it.
+   - **Ask us, if your API is public.** We write it for you. This usually takes longer, because we fit it in around other work.
+3. **Register.** A pull request to this repository adds `providers/<provider_id>/`: your server's base URL or the adapter, and your brand files. You open it, or we do when we wrote the adapter. BoxRouter reviews it, including any code and its safety, then merges it.
 4. **Save the test account.** An automatic release carries your registration to BoxRouter's service. BoxRouter sets up test access and network access for your API. Then it adds your application's work email as a contact and tells you when you can sign in. Sign in with that email at <https://boxrouter.ai/providers/test-account> and save your test account's credentials there. They never go in the form, a pull request, or an email.
 5. **Go live.** After you save the test account, going live is automatic. The tester runs against it every 30 minutes. When the required operations pass, local acceptance runs and BoxRouter creates a price version from the prices your discovery reports. Then it turns your provider on for customers who connect their own account with you and pay you directly.
 
 The [implement guide](https://boxrouter.ai/docs/providers/implement) takes a provider to a passing tester run; the rest of this page is step 3 in detail.
 
 ## Add a provider
+
+This section is for an adapter that BoxRouter hosts. If you can run your own server, which we
+prefer, [add a native endpoint](#add-a-native-endpoint) instead.
 
 An adapter implements the [Sandbox Provider Spec](https://github.com/boxrouter/sandbox-provider-spec)
 (SPS) operations over the provider's own API, and states the newest Provider API version, 1.1, as
