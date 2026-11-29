@@ -17,6 +17,9 @@ Its sizes include 2 vCPU and 4 GiB, the size BoxRouter asks for when a create na
 not claim two additions that a provider with the means may add: running as a named user
 (`user_selection`) and exact output bytes (`run.base64`); `docs/implement.md` says how.
 
+Every class an adapter lists is a Linux sandbox (`docs/implement.md` says why): leave out
+machines for other operating systems until the specification defines them.
+
 To ship a real provider, copy this directory and rename its Python package and distribution
 in `pyproject.toml`. Set the provider entry-point key there and `provider_id` in
 `src/<package>/sps-provider.yaml` to the same id, and set the display name in that manifest.
@@ -100,7 +103,7 @@ $ uv run --group tools sandbox-provider-spec test example \
 
 A full run takes a few minutes: it moves a 1 GiB file, waits for a final cost and waits for a
 60-second lifetime to end. Add `--quick` to skip those while you iterate. A provider with no
-timer of its own sets `lifetime_enforced_by="router"` on its class, and the tester then skips the lifetime wait. A provider whose sandboxes must not take a command and a pause, resume or stop at the same time sets `ordered_sessions=True` on its class.
+timer of its own sets `lifetime_enforced_by="router"` on its class, and the tester then skips the lifetime wait. A provider whose sandboxes must not take a command and a pause, resume or stop at the same time sets `ordered_sessions=True` on its class. A provider whose sandboxes report a memory total that is not the memory they can use sets `memory_totals_untrusted=True` on its class.
 
 Or serve the adapter over the standard HTTP API and test it as a native provider. A served adapter
 with several credential fields takes one token: `sps1.` and the unpadded base64url encoding of a

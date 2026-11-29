@@ -19,6 +19,12 @@ from websockets.sync.client import ClientConnection, connect
 
 pytestmark = [pytest.mark.loopback, pytest.mark.integration]
 
+# The tester's default image for prepared images: no python3 and no bash.
+ALPINE = (
+    "docker.io/library/alpine@sha256:"
+    "d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
+)
+
 
 def test_api_key_required(server: Any) -> None:
     status, _ = call(server.port, "POST", "/machines", key=None, body={})
@@ -351,7 +357,12 @@ def test_image_keeps_files_and_not_the_machines_configuration(server: Any) -> No
     source = made["machine_id"]
     restored = None
     try:
-        _exec(server.port, source, "printf saved >/tmp/marker; mkdir /tmp/dir")
+        # The 1 MiB blob outweighs how Docker rounds an image's size, so the saved files count.
+        _exec(
+            server.port,
+            source,
+            "printf saved >/tmp/marker; mkdir /tmp/dir; head -c 1048576 /dev/urandom >/tmp/blob",
+        )
         status, image = call_json(
             server.port,
             "POST",
@@ -606,6 +617,41 @@ def test_a_built_image_starts_machines_with_the_settings_it_was_built_with(serve
         assert result["out"].split() == ["65534", "/tmp", "built"]
         status, usage = call_json(server.port, "GET", f"/images/{image['image_id']}/usage")
         assert status == 200 and usage["machine_id"] is None
+    finally:
+        if machine_id is not None:
+            call(server.port, "DELETE", f"/machines/{machine_id}")
+        assert call(server.port, "DELETE", f"/images/{image['image_id']}")[0] == 200
+
+
+def test_a_machine_takes_nothing_from_its_image(server: Any) -> None:
+    # Exec, the directory calls and the terminal run Example Cloud's own tools, so they work in an
+    # image without python3 or bash; the programs a caller runs are the image's.
+    status, image = call_json(server.port, "POST", "/images", body={"pull": ALPINE})
+    assert status == 201, image
+    machine_id = None
+    try:
+        status, made = call_json(
+            server.port,
+            "POST",
+            "/machines",
+            body={"image_id": image["image_id"], "memory_mb": 64, "ttl_seconds": 600},
+        )
+        assert status == 201, made
+        machine_id = made["machine_id"]
+        path = f"/machines/{machine_id}/exec"
+        status, result = call_json(
+            server.port, "POST", path, body={"cmd": ["cat", "/etc/os-release"]}
+        )
+        assert status == 200 and result["code"] == 0 and "Alpine Linux" in result["out"], result
+        body = {"cmd": ["sleep", "60"], "timeout_s": 0.5}
+        status, result = call_json(server.port, "POST", path, body=body)
+        assert status == 200 and result["killed"] is True, result
+        status, listed = call_json(server.port, "GET", f"/machines/{machine_id}/fs?op=ls&path=/etc")
+        assert status == 200 and "os-release" in {item["name"] for item in listed["items"]}
+        _, socket = _open_tty(server, machine_id)  # no bash: the login shell is sh
+        with socket:
+            socket.send(b"echo ready-$((40 + 2))\r")
+            _read_until(socket, b"ready-42")
     finally:
         if machine_id is not None:
             call(server.port, "DELETE", f"/machines/{machine_id}")

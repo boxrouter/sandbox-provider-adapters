@@ -23,7 +23,8 @@ existing provider API and the standard.
   ```
 
   The image is pinned by digest and provides `bash` and `python3`. Override
-  it with `--image <ref>`.
+  it with `--image <ref>`. Example Cloud copies its own tools from it (`python3`, which needs
+  `ldd` next to it, and `sleep`), so an override must have them too.
 
 ## Run
 
@@ -58,7 +59,7 @@ and a missing or empty one gets `401`. `GET /healthz` is unauthenticated.
 | `POST /machines/{id}/fs/rm` | `{path, recursive}` → `{}`; a link is removed, never followed; `409` for a non-empty directory without `recursive`; `400` for `/` |
 | `POST /machines/{id}/jobs` | `{cmd: [...], dir, env}` → `{job_id}`; a job keeps running after the call returns |
 | `GET /machines/{id}/jobs/{job_id}/log?offset=&wait=` | → `{out, err, offset, done, code}`; `offset` is `<stdout_pos>.<stderr_pos>`, `wait` long-polls up to 60 s |
-| `POST /machines/{id}/tty` | `{cmd: [...] or null, dir, env, cols, rows, term}` → `{tty_id, ws}`; starts the program (`bash -l` when `cmd` is null) on a pseudo-terminal, and `ws` is the path of its WebSocket |
+| `POST /machines/{id}/tty` | `{cmd: [...] or null, dir, env, cols, rows, term}` → `{tty_id, ws}`; starts the program (a login shell when `cmd` is null: `bash -l`, or `sh -l` in an image without `bash`) on a pseudo-terminal, and `ws` is the path of its WebSocket |
 | `WebSocket /machines/{id}/tty/{tty_id}` | binary frames carry the terminal's bytes in both directions; when the program ends, one text frame `{"exit": <code or null>}` and a close. It connects once, needs `X-Api-Key`, and closing it hangs up on the program's process group (a kill follows 5 seconds later) |
 | `POST /machines/{id}/tty/{tty_id}/resize` | `{cols, rows}` → `{}` |
 | `GET /machines/{id}/usage` | → `{cpu, memory_mb, started, ended, as_of}`; `ended` is null while the machine runs and then counts up to `as_of`, the time of the read |
@@ -78,6 +79,14 @@ matching HTTP status.
 - A machine is a container named `ec-<machine_id>` running `sleep
   <ttl_seconds>` (`sleep infinity` for a null ttl) with `auto_remove`, so
   Docker ends it when its lifetime runs out even if this server has stopped.
+- A machine may run any image, so it takes nothing from the image to work. Example Cloud's
+  own tools (a Python runtime and `sleep`, with the C libraries they load) are copied once from
+  the machine image into the Docker volume `example-cloud-tools-<image id>` (labelled
+  `example.tools=1`) and mounted read-only at `/.example-cloud` in every machine. The machine's
+  `sleep`, the helper that runs each `exec`, the directory calls and the terminal wrapper run
+  from there with the tools' own loader, so they work in an image with another C library (Alpine)
+  or none. The programs a caller runs come from the image as usual. Remove the volume with
+  `docker volume rm` once no machine runs; the next start copies the tools again.
 - `cpu` and `memory_mb` become the container's CPU and memory limits. `env`
   becomes the container environment; `exec` and `jobs` add theirs per call.
 - `tags` become container labels `example.tag.<k>`, alongside
@@ -109,9 +118,8 @@ matching HTTP status.
   memory.
 - A job's record is kept for ten minutes after it exits; then `log`
   returns `not_found`.
-- `exec`, `jobs` and the directory calls run a small Python helper inside the machine, so a
-  machine needs `python3` in its image. An image built with `POST /images` from a registry
-  image without it starts, but those calls fail on it.
+- `exec` writes each command's outcome to a file under `/tmp` in the machine, so an image
+  needs a writable `/tmp` (every common base image has one).
 - There is one account, one region and no TLS; `X-Api-Key` only checks
   presence.
 

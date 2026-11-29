@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.2
+
+- Example Cloud runs any image. Its exec helper, directory calls, terminal wrapper and machine
+  process ran the image's own `python3`, `sh` and `sleep`, so a prepared Alpine image (the tester's
+  default) failed `images.v1.prepare_oci` on `run`. It now copies its own tools (a Python runtime
+  and `sleep`, with their C libraries) from its machine image into the Docker volume
+  `example-cloud-tools-<image id>` and runs them read-only in every machine. Ported from the SPS
+  template.
+- Brought level with the SPS 0.7.6 template: the README's Linux-only note and
+  `memory_totals_untrusted`, and `py.typed`.
+
 ## 0.4.1
 
 - Vendor the SPS 0.7.6 wheel (the newest release, replacing 0.5.205; its SHA-256 matches the release's `SHA256SUMS`); `uv.lock` follows. Written by `scripts/refresh_example_spec.py`.

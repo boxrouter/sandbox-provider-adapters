@@ -6,6 +6,12 @@ Machines are plain Docker containers whose main process is ``sleep <ttl>``
 with auto-remove, so a machine ends when its lifetime runs out even if the
 fake API server has already stopped. Usage records live in a SQLite file
 under the server's state directory and outlive their container.
+
+A machine may run any image, so it needs nothing from the image: Example Cloud's own tools (a
+Python runtime and ``sleep``, copied with their C libraries from the machine image) sit in a Docker
+volume, mounted read-only at ``/.example-cloud``. The machine's main process, the exec supervisor,
+the directory calls and the terminal wrapper all run from there, as a real provider's own agent
+does.
 """
 
 from __future__ import annotations
@@ -35,6 +41,49 @@ IMAGE = "python:3.13-slim@sha256:70729b46c69b4f1e97c4822c1af3df53a1476cf5ddc6c08
 # `docker images --filter label=example.snapshot=1`.
 IMAGE_LABEL = "example.snapshot"
 IMAGE_REPOSITORY = "example-cloud-image"
+
+# Example Cloud's tools, in one volume per machine image, found with
+# `docker volume ls --filter label=example.tools=1`.
+TOOLS_LABEL = "example.tools"
+TOOLS_DIR = "/.example-cloud"
+_TOOLS = f"{TOOLS_DIR}/rt"
+# The tools' own loader and libraries run them, so they work in an image with another C library
+# (Alpine's musl) or none at all; a program they start uses the image's own.
+_LOADER = [f"{_TOOLS}/lib/ld.so", "--library-path", f"{_TOOLS}/lib"]
+_PYTHON = [*_LOADER, f"{_TOOLS}/bin/python3", "-I"]
+_SLEEP = [*_LOADER, f"{_TOOLS}/bin/sleep"]
+
+# Runs once per machine image, in a container of that image with the tools volume at /tools:
+# copies the image's Python (with its standard library) and `sleep`, and every C library they
+# load, into /tools/rt. A second copy racing it loses the rename and removes its own.
+_TOOLS_SCRIPT = """
+import compileall, glob, os, shutil, subprocess, sys, sysconfig, uuid
+if os.path.isdir("/tools/rt"):
+    raise SystemExit(0)
+work = f"/tools/.rt-{uuid.uuid4().hex}"
+stdlib = sysconfig.get_paths()["stdlib"]
+os.makedirs(f"{work}/bin")
+os.makedirs(f"{work}/lib")
+shutil.copytree(stdlib, f"{work}/lib/{os.path.basename(stdlib)}",
+                ignore=shutil.ignore_patterns("test", "idlelib", "tkinter", "turtledemo", "ensurepip"))
+programs = {"python3": os.path.realpath(sys.executable), "sleep": shutil.which("sleep")}
+for name, path in programs.items():
+    shutil.copy2(path, f"{work}/bin/{name}")
+listed = subprocess.run(["ldd", *programs.values(), *glob.glob(f"{stdlib}/lib-dynload/*.so")],
+                        capture_output=True, text=True, check=True).stdout
+for line in listed.splitlines():
+    words = line.split()
+    if "=>" in words and words[words.index("=>") + 1].startswith("/"):
+        found = words[words.index("=>") + 1]
+        shutil.copy2(os.path.realpath(found), f"{work}/lib/{os.path.basename(found)}")
+    elif words and words[0].startswith("/") and "/ld-linux" in words[0]:
+        shutil.copy2(os.path.realpath(words[0]), f"{work}/lib/ld.so")
+compileall.compile_dir(f"{work}/lib", quiet=2, workers=0)
+try:
+    os.rename(work, "/tools/rt")
+except OSError:
+    shutil.rmtree(work)
+"""
 
 EXEC_OUTPUT_CAP = 16 * 1024 * 1024
 JOB_OUTPUT_KEEP = 4 * 1024 * 1024
@@ -175,6 +224,36 @@ elif op == "rm":
                 fail("conflict", "directory is not empty")
             raise
     print("{}")
+"""
+
+# Runs inside the machine for a terminal: records its own pid (the id of the process group that
+# Docker's exec makes it lead), then becomes the program, a login shell when none is given.
+_TTY_WRAPPER = """
+import os, shutil, signal, sys
+with open(sys.argv[1], "w") as handle:
+    handle.write(str(os.getpid()))
+argv = sys.argv[2:] or ["bash" if shutil.which("bash") else "sh", "-l"]
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # Python ignores it, and the program would inherit that
+try:
+    os.execvp(argv[0], argv)
+except OSError as exc:
+    print(f"{argv[0]}: {exc.strerror}", file=sys.stderr)
+    raise SystemExit(127)
+"""
+
+# Runs inside the machine: sends a signal to the process group whose id is in a file.
+_SIGNAL_GROUP = """
+import os, signal, sys
+try:
+    with open(sys.argv[1]) as handle:
+        os.killpg(int(handle.read()), getattr(signal, "SIG" + sys.argv[2]))
+except (OSError, ValueError):
+    pass
+if sys.argv[2] == "KILL":
+    try:
+        os.remove(sys.argv[1])
+    except OSError:
+        pass
 """
 
 _FS_STATUS = {
@@ -353,6 +432,7 @@ class ExampleCloud:
             self.image_id = self.client.images.get(image).id
         except ImageNotFound:
             self.image_id = self.client.images.pull(image).id
+        self.tools = self._install_tools()
         self.db_path = state_dir / "usage.db"
         self._init_db()
         self.jobs: dict[str, _Job] = {}
@@ -362,6 +442,25 @@ class ExampleCloud:
         self._last_prune = 0.0
         self._watcher = threading.Thread(target=self._watch_events, daemon=True)
         self._watcher.start()
+
+    def _install_tools(self) -> str:
+        """The volume that holds Example Cloud's tools, filled from the machine image the first
+        time; it needs `python3`, `ldd` and `sleep`, as the default image has."""
+        name = f"example-cloud-tools-{self.image_id.split(':')[-1][:12]}"
+        try:
+            self.client.volumes.get(name)
+        except NotFound:
+            self.client.volumes.create(name, labels={TOOLS_LABEL: "1"})
+        self.client.containers.run(
+            self.image_id,
+            ["python3", "-I", "-c", _TOOLS_SCRIPT],
+            entrypoint=[],
+            user="0",
+            volumes={name: {"bind": "/tools", "mode": "rw"}},
+            network_disabled=True,
+            remove=True,
+        )
+        return name
 
     # -- database -----------------------------------------------------------
 
@@ -507,7 +606,7 @@ class ExampleCloud:
         }
         for key, value in tags.items():
             labels[f"example.tag.{key}"] = value
-        command = ["sleep", str(int(ttl))] if ttl is not None else ["sleep", "infinity"]
+        command = [*_SLEEP, str(int(ttl)) if ttl is not None else "infinity"]
         base_image = self.image_id
         environment = dict(env)
         entrypoint: list[str] | None = None
@@ -521,7 +620,8 @@ class ExampleCloud:
             environment = {**{name: "" for name in inherited["env"]}, **env}
         elif source is not None:
             # A built image keeps the settings it was built with (its environment, directory and
-            # user). Its own entrypoint never runs: the machine's process is always `sleep`.
+            # user). Its own entrypoint never runs: the machine's process is always Example
+            # Cloud's `sleep`.
             base_image = source["docker_id"]
             entrypoint = []
         try:
@@ -532,6 +632,7 @@ class ExampleCloud:
                 name=f"ec-{machine_id}",
                 environment=environment,
                 labels=labels,
+                volumes={self.tools: {"bind": TOOLS_DIR, "mode": "ro"}},
                 nano_cpus=max(int(cpu * 1_000_000_000), 10_000_000),
                 mem_limit=f"{memory_mb}m",
                 auto_remove=True,
@@ -841,7 +942,7 @@ class ExampleCloud:
         try:
             exec_id = self.streams.api.exec_create(
                 native.id,
-                ["python3", "-c", _SUPERVISOR, spec],
+                [*_PYTHON, "-c", _SUPERVISOR, spec],
                 environment=env,
                 workdir=cwd,
                 stdin=False,
@@ -991,7 +1092,7 @@ class ExampleCloud:
     def fs_op(self, machine_id: str, op: str, path: str, *extra: str) -> dict[str, Any]:
         """Run one directory call (`ls`, `stat`, `mkdir`, `rm`) inside the machine."""
         result = self.exec_command(
-            machine_id, ["python3", "-c", _FS_SCRIPT, op, path, *extra], None, {}, 60.0
+            machine_id, [*_PYTHON, "-c", _FS_SCRIPT, op, path, *extra], None, {}, 60.0
         )
         if result["killed"] or result["code"] != 0:
             raise ApiError(502, "provider_error", f"{op} failed: {result['err'][-200:]}")
@@ -1148,7 +1249,7 @@ class ExampleCloud:
         pid_path = f"/tmp/.ec-tty-{tty_id}.pid"
         # The program is the session leader that Docker's exec gives it; the wrapper records its
         # pid (the process group's id) and then becomes the program.
-        argv = ["sh", "-c", 'echo $$ >"$0"; exec "$@"', pid_path, *(cmd or ["bash", "-l"])]
+        argv = [*_PYTHON, "-c", _TTY_WRAPPER, pid_path, *(cmd or [])]
         try:
             exec_id = self.streams.api.exec_create(
                 native.id,
@@ -1248,12 +1349,9 @@ class ExampleCloud:
         except ApiError:
             return
         for signal, wait in (("HUP", 5.0), ("KILL", 0.0)):
-            script = f'kill -s {signal} -- "-$(cat {tty.pid_path})" 2>/dev/null; true'
             with contextlib.suppress(DockerException, RequestException):
-                native.exec_run(["sh", "-c", script])
+                native.exec_run([*_PYTHON, "-c", _SIGNAL_GROUP, tty.pid_path, signal])
             time.sleep(wait)
-        with contextlib.suppress(DockerException, RequestException):
-            native.exec_run(["rm", "-f", tty.pid_path])
 
     # -- usage --------------------------------------------------------------
 
