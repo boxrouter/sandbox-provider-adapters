@@ -157,3 +157,13 @@ def test_main_fails_on_a_doctored_wheel(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(wheel_check, "get", sums)
     monkeypatch.setattr(sys, "argv", ["check_spec_wheels.py", "--root", str(tmp_path)])
     assert wheel_check.main() == 1
+
+
+def test_the_live_suite_reads_boxrouters_own_key_for_the_provider() -> None:
+    """BoxRouter tests every provider on its own account (founder, 2026-11-29): the job reads the
+    provider's INTERNAL slot of infra's provider-accounts registry, the only names its role may read."""
+    read = steps("live")["Read BoxRouter's key for the provider"]["run"]
+    assert 'name="BOXROUTER_PROVIDER_${id}_INTERNAL_${upper}"' in read
+    assert "BOXROUTER_CONTRIBUTED_" not in (ROOT / ".github" / "workflows" / "live.yml").read_text()
+    role = steps("live")["Assume the provider's live-suite role"]["with"]["role-to-assume"]
+    assert role.endswith(":role/sandbox-providers-live-${{ env.PROVIDER }}")

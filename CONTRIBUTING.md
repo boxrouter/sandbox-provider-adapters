@@ -2,14 +2,14 @@
 
 ## How a provider goes live
 
-1. **Apply.** Send the form at <https://boxrouter.ai/providers>. Say which option in step 2 you want, and give the work email of the person who saves your test account. We reply by email.
-2. **Choose who hosts it.** In the first two options, you run the tester until it passes.
+1. **Apply.** Send the form at <https://boxrouter.ai/providers>. Say which option in step 2 you want. We reply by email.
+2. **Choose who hosts it.** In the first two options, you run the tester on your own account until it passes. Custom images are required: BoxRouter runs its own standard image on every provider ([Custom images are required](https://boxrouter.ai/docs/providers/standard-image)).
    - **Host it yourself (preferred).** Serve SPS from your own server and [register its URL](#add-a-native-endpoint). This is the fastest to review, because there is no adapter code to read.
    - **Write an adapter and we host it.** If you cannot run a server, [add an adapter](#add-a-provider) to this repository. After we review and merge it, BoxRouter runs it.
    - **Ask us, if your API is public.** We write it for you. This usually takes longer, because we fit it in around other work.
 3. **Register.** A pull request to this repository adds `providers/<provider_id>/`: your server's base URL or the adapter, and your brand files. You open it, or we do when we wrote the adapter. BoxRouter reviews it, including any code and its safety, then merges it.
-4. **Save the test account.** An automatic release carries your registration to BoxRouter's service. BoxRouter sets up test access and network access for your API. Then it adds your application's work email as a contact and tells you when you can sign in. Sign in with that email at <https://boxrouter.ai/providers/test-account> and save your test account's credentials there. They never go in the form, a pull request, or an email.
-5. **Go live.** After you save the test account, going live is automatic. The tester runs against it every 30 minutes. When the required operations pass, local acceptance runs and BoxRouter creates a price version from the prices your discovery reports. Then it turns your provider on for customers who connect their own account with you and pay you directly.
+4. **We sign up, you add credits.** An automatic release carries your registration to BoxRouter's service. BoxRouter signs up for its own company account with you and stores that account's key itself, the way it holds every provider's. You add credits to that account for the tests BoxRouter runs: send credit or promo codes to <support@boxrouter.ai>, never in a pull request, an issue or a commit. No credential of yours is ever asked for.
+5. **Go live.** Going live is automatic once the tests pass on BoxRouter's account. The tester runs against it every 30 minutes. When the required operations pass, local acceptance runs and BoxRouter creates a price version from the prices your discovery reports. Then it turns your provider on for customers who connect their own account with you and pay you directly.
 
 The [implement guide](https://boxrouter.ai/docs/providers/implement) takes a provider to a passing tester run; the rest of this page is step 3 in detail.
 
@@ -64,13 +64,13 @@ runs only. The release never ships it: BoxRouter runs your adapter on the SPS re
 release, daily), so a copy starts current; replace the wheel with the newest release when you next
 update your adapter.
 
-Never put test-account credentials in a pull request, commit, source file, log or review text.
+Never put a credential, or a credit or promo code, in a pull request, commit, source file, log or review text.
 
 ## Provider ids
 
 A folder name, `provider_id` and entry-point name match `^[a-z0-9-]{2,32}$`, the SPS rule
 (`docker-engine` is valid). Where Python needs an identifier, replace `-` with `_`: the package is
-`sps_provider_docker_engine`, and the test-account secret name is `BOXROUTER_CONTRIBUTED_DOCKER_ENGINE_<FIELD>`.
+`sps_provider_docker_engine`, and BoxRouter's secret for the key is `BOXROUTER_PROVIDER_DOCKER_ENGINE_INTERNAL_<FIELD>`.
 
 ## Add a native endpoint
 
@@ -99,7 +99,7 @@ An owning provider's update must:
 
 1. Change only that provider's folder, raise its `version`, and add a line to its `CHANGELOG.md`.
 2. Pass `checks.yml` and the provider's offline tests.
-3. Pass `live.yml` on the final pull-request head SHA. It runs with the test account from step 4 of [How a provider goes live](#how-a-provider-goes-live), after a maintainer adds the `live-test` label. This applies to an update by a provider that is already registered. A new provider has no test account or live role before its registration merges, so its first live run happens after the merge.
+3. Pass `live.yml` on the final pull-request head SHA. It runs on BoxRouter's account from step 4 of [How a provider goes live](#how-a-provider-goes-live), after a maintainer adds the `live-test` label. This applies to an update by a provider that is already registered. A new provider has no BoxRouter account or live role before its registration merges, so its first live run happens after the merge.
 4. Complete the agent review, then receive a maintainer merge.
 
 ## Licence Of Your Contribution

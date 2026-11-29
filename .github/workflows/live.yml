@@ -2,8 +2,10 @@ name: live
 
 # The live suite for one provider folder, run only after a maintainer adds the `live-test` label.
 # pull_request_target runs this file from main, so a pull request cannot change which credential
-# the job gets. The job reads one provider's test-account secrets through GitHub OIDC (role
-# sandbox-providers-live-<p>, trusted only for the environment provider-<p>) and nothing else.
+# the job gets. The job reads BoxRouter's own key for one provider, its INTERNAL secrets
+# BOXROUTER_PROVIDER_<ID>_INTERNAL_<FIELD>, through GitHub OIDC (role sandbox-providers-live-<p>,
+# trusted only for the environment provider-<p>; infra modules/contributed-provider-ci) and nothing else.
+# The pull request's code runs on this runner, so a maintainer labels only code they have reviewed.
 # The proxy script is fetched from main, never from the pull request. A new push removes the label.
 on:
   pull_request_target:
@@ -18,7 +20,7 @@ concurrency:
 
 env:
   AWS_REGION: us-east-2
-  # Account that holds the test-account secrets and the sandbox-providers-live-<p> roles.
+  # Account that holds BoxRouter's provider-key secrets and the sandbox-providers-live-<p> roles.
   AWS_ACCOUNT_ID: "276996008033"
   PR_NUMBER: ${{ github.event.pull_request.number }}
   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -141,7 +143,7 @@ jobs:
           uv venv "$RUNNER_TEMP/tester"
           uv pip install --python "$RUNNER_TEMP/tester/bin/python" \
             "sandbox-provider-spec[http] @ file://$wheel"
-      - name: Assume the provider's test-account role
+      - name: Assume the provider's live-suite role
         id: aws
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
@@ -149,7 +151,7 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           output-credentials: true
           output-env-credentials: false
-      - name: Read the test-account secrets
+      - name: Read BoxRouter's key for the provider
         env:
           AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
@@ -160,7 +162,7 @@ jobs:
           : > "$RUNNER_TEMP/field-env.txt"
           while read -r field need; do
             upper=$(printf '%s' "$field" | tr 'a-z' 'A-Z')
-            name="BOXROUTER_CONTRIBUTED_${id}_${upper}"
+            name="BOXROUTER_PROVIDER_${id}_INTERNAL_${upper}"
             if ! value=$(aws secretsmanager get-secret-value --secret-id "$name" \
                 --query SecretString --output text 2>"$RUNNER_TEMP/aws-error.txt"); then
               if [ "$need" = optional ] && grep -q ResourceNotFoundException "$RUNNER_TEMP/aws-error.txt"; then

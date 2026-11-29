@@ -22,4 +22,4 @@ body:
     id: notes
     attributes:
       label: Notes
-      description: Link public documentation. Never post an API key or a test-account credential.
+      description: Link public documentation. Never post an API key, a credential or a credit code.
