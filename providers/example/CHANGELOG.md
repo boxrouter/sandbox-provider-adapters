@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3
+
+- Vendor the SPS 0.7.12 wheel (the newest release, replacing 0.7.6; its SHA-256 matches the release's `SHA256SUMS`); `uv.lock` follows. Written by `scripts/refresh_example_spec.py`.
+
 ## 0.4.2
 
 - Example Cloud runs any image. Its exec helper, directory calls, terminal wrapper and machine
