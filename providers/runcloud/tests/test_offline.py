@@ -596,17 +596,59 @@ def test_prepare_is_idempotent_and_refuses_what_it_cannot_do(
         with pytest.raises(SpsError) as error:
             await p.image_prepare(_image(tmp_path, other="x"), idempotency_key="same")
         assert error.value.code == "conflict"
-        root_user = ImageRequest(
-            source=OciSource(oci="alpine", digest=DIGEST, config=ImageConfig(user="1000"))
-        )
         dockerfile = ImageRequest(source=DockerfileSource(dockerfile="FROM alpine"))
-        for request in (root_user, dockerfile):
-            with pytest.raises(SpsError) as error:
-                await p.image_prepare(request, idempotency_key=uuid.uuid4().hex)
-            assert error.value.code == "unsupported"
+        with pytest.raises(SpsError) as error:
+            await p.image_prepare(dockerfile, idempotency_key=uuid.uuid4().hex)
+        assert error.value.code == "unsupported"
+        bad_user = ImageRequest(
+            source=OciSource(oci="alpine", digest=DIGEST, config=ImageConfig(user="a b"))
+        )
+        with pytest.raises(SpsError) as error:
+            await p.image_prepare(bad_user, idempotency_key=uuid.uuid4().hex)
+        assert error.value.code == "invalid_request"
         with pytest.raises(SpsError) as error:
             await p.image_get(str(uuid.uuid4()))
         assert error.value.code == "not_found"
+
+    go(main())
+
+
+def test_commands_run_as_the_image_user(cloud: FakeRunCloud, tmp_path: Path) -> None:
+    import os
+
+    async def main() -> None:
+        p = provider(cloud)
+        me = f"{os.getuid()}:{os.getgid()}"
+        config = ImageConfig(user=me, home=str(tmp_path), workdir=str(tmp_path))
+        source = OciSource(oci="docker.io/library/debian", digest=DIGEST, config=config)
+        image = await p.image_prepare(ImageRequest(source=source), idempotency_key="as-user")
+        box = await p.create(
+            CreateRequest(image={"provider_artifact": image.id}), idempotency_key="key-as-user"
+        )
+        assert cloud.creates[-1]["tags"]["_sps.user"] == me
+        assert cloud.creates[-1]["env"]["HOME"] == str(tmp_path)
+        res = await p.run(box.id, RunRequest(argv=["sh", "-c", "id -u; id -g; echo $HOME"]))
+        assert res.stdout == f"{os.getuid()}\n{os.getgid()}\n{tmp_path}\n"
+        process = await p.process_start(box.id, ProcessStartRequest(argv=["id", "-u"]))
+        page = await p.process_output(box.id, process.id, wait_ms=5000)
+        while page.state != "exited":
+            page = await p.process_output(box.id, process.id, cursor=page.next_cursor, wait_ms=5000)
+        assert page.exit_code == 0
+
+        missing = OciSource(
+            oci="docker.io/library/debian", digest=DIGEST, config=ImageConfig(user="nobody-sps-x")
+        )
+        image = await p.image_prepare(ImageRequest(source=missing), idempotency_key="no-user")
+        box = await p.create(
+            CreateRequest(image={"provider_artifact": image.id}), idempotency_key="key-no-user"
+        )
+        res = await p.run(box.id, RunRequest(argv=["true"]))
+        assert res.exit_code == 126 and "no such user" in res.stderr
+
+        cloud.no_python.add(f"docker.io/library/debian@{DIGEST}")
+        with pytest.raises(SpsError) as error:
+            await provider(cloud).run(box.id, RunRequest(argv=["true"]))
+        assert error.value.code == "unsupported"
 
     go(main())
 

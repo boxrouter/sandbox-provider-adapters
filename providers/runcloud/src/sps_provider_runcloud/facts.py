@@ -50,12 +50,12 @@ OUTBOUND = ("http", "any_tcp", "udp")
 IMAGE_OPERATIONS = ("image.prepare", "image.get", "image.list", "image.delete")
 # Prepared images come from a public OCI image at a digest. run.cloud converts the image into a
 # microVM root filesystem; the image's entrypoint never runs, and the caller's environment and
-# working directory are the defaults of every command in a sandbox made from it.
+# working directory and user are the defaults of every command in a sandbox made from it.
 CUSTOM_IMAGES = {
     "source": "oci",
     "prepared": True,
     "runs_entrypoint": False,
-    "image_config": ["env", "workdir"],
+    "image_config": ["env", "workdir", "user"],
     "image_defaults": True,
 }
 IMAGE_CONTEXT_BYTES = 512 * 1024 * 1024  # the floor the spec sets; no build context is read

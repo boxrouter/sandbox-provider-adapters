@@ -107,10 +107,12 @@ STARTING = {"pending", "starting", "building_image"}
 DIRECT_RUN_S = 90  # a direct exec holds one request open; the edge closes requests near 100 s
 TAG_PREFIX = "_sps."  # tags the adapter keeps for itself; they are not labels
 TAG_WORKDIR = TAG_PREFIX + "workdir"
+TAG_USER = TAG_PREFIX + "user"
 TAG_IMAGE = TAG_PREFIX + "image"
 MAX_TAG_VALUE = 256
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ROOT_USERS = (None, "", "root", "0", "0:0", "root:root")
+_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?$")
 _PROCESS_ID = re.compile(r"^p[0-9a-f]{24}$")
 _STATES = {
     "running": "running",
@@ -252,8 +254,12 @@ def _plan(request: CreateRequest, prepared: Mapping[str, Any] | None = None) -> 
         image = str(prepared.get("ref") or prepared["name"])
         env = {**dict(meta.get("env") or {}), **env}  # the caller's own env wins
         tags[TAG_IMAGE] = str(prepared["id"])
+        home = {"HOME": str(meta["home"])} if meta.get("home") else {}
+        env = {**home, **env}
         if meta.get("workdir"):
             tags[TAG_WORKDIR] = str(meta["workdir"])
+        if meta.get("user"):
+            tags[TAG_USER] = str(meta["user"])
     body: dict[str, Any] = {
         "image": image,
         "cpu": size.cpu,
@@ -305,7 +311,8 @@ class RuncloudProvider(Provider):
             transport=transport,
             timeout=httpx.Timeout(60.0, connect=10.0),
         )
-        self._workdirs: dict[str, str | None] = {}  # sandbox id -> its image's directory
+        # sandbox id -> its image's working directory and user
+        self._defaults: dict[str, tuple[str | None, str | None]] = {}
 
     # -- transport ------------------------------------------------------------
 
@@ -384,7 +391,7 @@ class RuncloudProvider(Provider):
         # know is a sandbox that has not ended.
         mapped = "destroyed" if state in ENDED else _STATES.get(state, "running")
         tags = dict(raw.get("tags") or {})
-        self._workdirs[raw["id"]] = tags.get(TAG_WORKDIR) or None
+        self._defaults[raw["id"]] = (tags.get(TAG_WORKDIR) or None, tags.get(TAG_USER) or None)
         created = _time(raw["created_at"])
         timeout = int(raw.get("timeout_seconds") or 0)
         ends = created + timedelta(seconds=timeout) if timeout > 0 else None
@@ -487,12 +494,18 @@ class RuncloudProvider(Provider):
         return await self._exec(sandbox_id, argv, int(wait_s) + 30)
 
     @staticmethod
-    def _spec(argv: Any, cwd: str | None, env: Mapping[str, str], timeout: float | None) -> dict:
+    def _spec(
+        argv: Any,
+        cwd: str | None,
+        env: Mapping[str, str],
+        timeout: float | None,
+        user: str | None = None,
+    ) -> dict:
         if not argv or not all(isinstance(a, str) for a in argv):
             raise SpsError("invalid_request", "argv must be a non-empty list of strings")
         if cwd is not None and not cwd.startswith("/"):
             raise SpsError("invalid_request", "cwd must be an absolute path")
-        return {"argv": list(argv), "cwd": cwd, "env": dict(env), "timeout": timeout}
+        return {"argv": list(argv), "cwd": cwd, "env": dict(env), "timeout": timeout, "user": user}
 
     # -- operations -----------------------------------------------------------
 
@@ -587,8 +600,9 @@ class RuncloudProvider(Provider):
         timeout_ms = request.timeout_ms
         if not 1 <= timeout_ms <= MAX_RUN_S * 1000:
             raise SpsError("invalid_request", f"timeout_ms must be 1 to {MAX_RUN_S * 1000}")
-        cwd = await self._cwd(sandbox_id, request.cwd)
-        spec = self._spec(request.argv, cwd, request.env, timeout_ms / 1000)
+        workdir, user = await self._image_defaults(sandbox_id)
+        cwd = request.cwd if request.cwd is not None else workdir
+        spec = self._spec(request.argv, cwd, request.env, timeout_ms / 1000, user)
         directory = f"{ROOT}/r/{secrets.token_hex(12)}"
         caps = (limit + 1, limit + 1)  # one byte over the limit shows that it was cut
         wait = min(timeout_ms / 1000 + 2, POLL_S)
@@ -762,8 +776,9 @@ class RuncloudProvider(Provider):
             raise SpsError("unsupported", "This adapter does not claim processes.input")
         if request.user is not None:
             raise SpsError("unsupported", "This adapter does not claim user_selection")
-        cwd = await self._cwd(sandbox_id, request.cwd)
-        spec = self._spec(request.argv, cwd, request.env, None)
+        workdir, user = await self._image_defaults(sandbox_id)
+        cwd = request.cwd if request.cwd is not None else workdir
+        spec = self._spec(request.argv, cwd, request.env, None, user)
         process_id = "p" + secrets.token_hex(12)
         never = 1 << 62
         try:
@@ -894,16 +909,17 @@ class RuncloudProvider(Provider):
 
     # -- defaults from the image ----------------------------------------------
 
-    async def _cwd(self, sandbox_id: str, cwd: str | None) -> str | None:
-        """The directory a command runs in: the caller's, else the image's working directory."""
-        if cwd is not None:
-            return cwd
-        if sandbox_id not in self._workdirs:
+    async def _image_defaults(self, sandbox_id: str) -> tuple[str | None, str | None]:
+        """The working directory and user of the image the sandbox started from: the defaults of
+        every command and process. Both are None for the ready-made image."""
+        if sandbox_id not in self._defaults:
             self._to_sandbox(await self._sandbox(sandbox_id))  # fills the cache from the tags
-        return self._workdirs.get(sandbox_id)
+        return self._defaults.get(sandbox_id, (None, None))
 
     async def _run_direct(self, sandbox_id: str, spec: Mapping[str, Any], limit: int) -> RunResult:
         """`run` on an image without `python3`: one exec call that returns the output as text."""
+        if spec["user"]:
+            raise SpsError("unsupported", "A non-root image user needs python3 in the image")
         timeout_s = max(1, min(math.ceil(spec["timeout"]), DIRECT_RUN_S))
         body: dict[str, Any] = {
             "cmd": spec["argv"],
@@ -1007,8 +1023,9 @@ class RuncloudProvider(Provider):
         ):
             raise SpsError("unsupported", "A run.cloud image boots a sandbox of any size")
         config = source.config
-        if config.user not in _ROOT_USERS:
-            raise SpsError("unsupported", "run.cloud runs commands as root")
+        user = None if config.user in _ROOT_USERS else config.user
+        if user is not None and (len(user) > MAX_TAG_VALUE or not _USER.match(user)):
+            raise SpsError("invalid_request", "user must be a user, uid, user:group or uid:gid")
         workdir = config.workdir or None
         if workdir is not None and (not workdir.startswith("/") or len(workdir) > MAX_TAG_VALUE):
             raise SpsError(
@@ -1022,6 +1039,8 @@ class RuncloudProvider(Provider):
                 "labels": dict(request.labels),
                 "env": dict(config.env),
                 "workdir": workdir,
+                "user": user,
+                "home": config.home if user is not None else None,
             }
         }
         name = "sps-" + hashlib.sha256(idempotency_key.encode()).hexdigest()[:40]

@@ -11,7 +11,8 @@ execs of the same script in `poll` mode wait for new output or the exit, and ret
 given offsets as base64. The files stay until the sandbox ends (`run` removes its own).
 
 `start` argv: start <dir> <spec JSON> <wait seconds> <max bytes per stream>; the spec holds the
-              argv, cwd, env, timeout, the read caps and whether to remove a finished record
+              argv, cwd, env, timeout, the user to run as (None: root), the read caps and
+              whether to remove a finished record
 `poll`  argv: poll <dir> <wait seconds> <out offset> <err offset> <out cap> <err cap>
               <max bytes per stream> <remove when read: 0 or 1>
 
@@ -107,6 +108,32 @@ def write_exit(d, doc):
         json.dump(doc, f)
     os.rename(d + "/exit.tmp", d + "/exit")
 
+# The function that makes the child the image's user (user, uid, user:group or uid:gid), or
+# None to stay root. A uid with no entry in /etc/passwd gets gid 0.
+def drop_to(user):
+    if not user:
+        return None
+    import grp, pwd
+    name, _, group = user.partition(":")
+    try:
+        entry = pwd.getpwuid(int(name)) if name.isdigit() else pwd.getpwnam(name)
+        uid, gid = entry.pw_uid, entry.pw_gid
+    except KeyError:
+        if not name.isdigit():
+            raise LookupError("no such user: %s" % name)
+        uid, gid = int(name), 0
+    if group:
+        try:
+            gid = int(group) if group.isdigit() else grp.getgrnam(group).gr_gid
+        except KeyError:
+            raise LookupError("no such group: %s" % group)
+    def drop():
+        if os.getuid() == 0:
+            os.setgroups([])
+        os.setgid(gid)
+        os.setuid(uid)
+    return drop
+
 def supervise(d, spec, ready):
     devnull = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
@@ -119,10 +146,11 @@ def supervise(d, spec, ready):
     try:
         child = subprocess.Popen(
             spec["argv"], cwd=spec["cwd"], env=env, stdin=devnull, stdout=out, stderr=err,
-            start_new_session=True, close_fds=True,
+            start_new_session=True, close_fds=True, preexec_fn=drop_to(spec.get("user")),
         )
-    except OSError as error:
-        os.write(err, ("%s: %s\n" % (spec["argv"][0], error.strerror)).encode())
+    except (OSError, LookupError, subprocess.SubprocessError) as error:
+        reason = getattr(error, "strerror", None) or str(error)
+        os.write(err, ("%s: %s\n" % (spec["argv"][0], reason)).encode())
         code = 127 if isinstance(error, FileNotFoundError) else 126
         write_exit(d, {"code": code, "timed_out": False})
         os.write(ready, b"x")

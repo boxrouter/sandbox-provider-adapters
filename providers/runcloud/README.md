@@ -11,12 +11,12 @@ with the account's API key, and nothing else.
 | SPS | run.cloud |
 | --- | --- |
 | `create` | `POST /run-cloud/sandboxes` with `Idempotency-Key`, then `GET` until `running`. The lifetime is `timeoutSeconds` with `onTimeout: "destroy"`; idle pausing is off. A digest of the request is the sandbox `name`, so a repeated key with another body is `conflict`. |
-| labels, `list` | run.cloud tags, filtered server-side with `?tag=key:value`. Tags that start with `_sps.` are the adapter's own (the image's working directory and id) and are not labels. |
+| labels, `list` | run.cloud tags, filtered server-side with `?tag=key:value`. Tags that start with `_sps.` are the adapter's own (the image's id, working directory and user) and are not labels. |
 | `get`, `destroy` | `GET` and `DELETE /run-cloud/sandboxes/{id}` |
 | `run`, `process.start`, `process.output` | `POST .../exec` of a small supervisor (`guest.py`) that starts the argv in its own session, writes its output and exit status under `/tmp/.sps/`, and returns bytes from given offsets. A long command or process therefore never holds one HTTP request open, and output need not be UTF-8. At a `run` timeout the supervisor kills the command's whole session. |
-| `image.prepare` | `POST /run-cloud/images` with the public OCI image at the caller's digest. run.cloud pulls it and converts it into a microVM root filesystem, once per digest for the whole platform; the image is `preparing` until that build ends. Each prepare is a registration named from the idempotency key, and its metadata holds the labels, the caller's `env` and `workdir`, and a digest of the request, so a repeated key with another request is `conflict`. run.cloud reads none of the config from a registry. |
+| `image.prepare` | `POST /run-cloud/images` with the public OCI image at the caller's digest. run.cloud pulls it and converts it into a microVM root filesystem, once per digest for the whole platform; the image is `preparing` until that build ends. Each prepare is a registration named from the idempotency key, and its metadata holds the labels, the caller's `env`, `workdir`, `user` and `home`, and a digest of the request, so a repeated key with another request is `conflict`. run.cloud reads none of the config from a registry. |
 | `image.get`, `image.list`, `image.delete` | `GET /run-cloud/images/{id}`, `GET /run-cloud/images` (labels and pages applied in the adapter), and `DELETE /run-cloud/images/{id}`. A deleted image is `not_found`, and so is a create that names it; a sandbox started from it keeps running. |
-| `create` from `{"provider_artifact": "<id>"}` | boots the prepared image. The image's `env` is the sandbox's environment (the caller's `env` wins), and its `workdir` is kept in the `_sps.workdir` tag: a command or process that names no directory runs there. The entrypoint never runs, commands run as root (a non-root `user` is refused at prepare), and the image binds no size. |
+| `create` from `{"provider_artifact": "<id>"}` | boots the prepared image. The image's `env` (with `HOME` from `home`) is the sandbox's environment, and the caller's `env` wins. Its `workdir` and `user` are kept in the `_sps.workdir` and `_sps.user` tags: a command or process that names no directory runs there, and every command and process runs as that user (the supervisor drops to its uid and gid before it execs the argv; a uid with no `/etc/passwd` entry gets gid 0, and an unknown name exits 126). The entrypoint never runs, and the image binds no size. |
 | `files.read`, `files.write` | `POST .../fs` in 512 KiB chunks; a write creates missing parent directories |
 | `cost` | `GET .../cost`: run.cloud's billed record, the nanodollar amounts it reports to Stripe, per meter (`cpu`, `cpu_burst`, `memory`), as `reported` costs. It is `accruing` while the sandbox runs and `final` within 10 minutes of its end, and stays readable for 30 days. On a 404 from `/cost` the adapter falls back to `GET .../usage` (see Cost below). |
 
@@ -48,8 +48,8 @@ At the list prices in discovery, these approximate the invoice. The exact amount
 `run` and the process operations exec `python3 -c SUPERVISOR` (`guest.py`). The script uses only
 the Python standard library and the image's `python3`. On an image without `python3` (run.cloud
 answers exit 127), `run` execs the argv directly in one call instead: the output is text, and the
-command may run for at most 90 seconds, because one request holds it. The process operations need
-the supervisor and answer `unsupported` there. It writes only
+command may run for at most 90 seconds, because one request holds it. The process operations, and
+`run` as a non-root image user, need the supervisor and answer `unsupported` there. It writes only
 under `/tmp/.sps/`, reads `/proc` to find the processes of the session it started, and signals
 only that session. It makes no network calls. Nothing outside the sandbox is touched.
 
