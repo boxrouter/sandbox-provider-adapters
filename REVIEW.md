@@ -2,12 +2,43 @@
 
 1. Read the diff with read-only repository access and no secrets. Never run code from the pull
    request.
-2. Check that every host named by the adapter is listed in the manifest's `api_domains`. Refuse
-   raw sockets and direct DNS access.
+2. Check that every host the adapter reaches is listed in the manifest's `api_domains`. Refuse raw
+   sockets and direct DNS access.
+
+   BoxRouter imports a reviewed adapter into its own service process, so review of items 2-4 is its
+   isolation. `checks.yml` runs `scripts/check_code.py` on the source under `src/` of each changed
+   provider (rules `import`, `builtin`, `introspection`, `network`, `process`, `import_time` and
+   `host`). Do not merge a pull request that fails it, and review a change that loosens it as a
+   change of its own. It reads the source without running it, so each item says what it enforces
+   and what review still reads for.
+
+   - Enforced: a string that starts with `http://`, `https://`, `ws://` or `wss://` names a listed
+     host (a host written with a `{` placeholder, a bare scheme and `ProviderInfo`'s documentation
+     URL are not checked); the asyncio and httpx calls that open sockets, resolve names or send a
+     request without a client are refused; each `httpx.AsyncClient` takes `transport=` and no
+     `proxy=` or `mounts=`.
+   - Review: a URL built from pieces, from credentials or from a response; every `websockets`
+     connection, which the run-time host rule does not cover; that `transport=` receives the
+     constructor's transport; and what is sent to the provider's own domain.
 3. Check process and code loading. Refuse `subprocess`, `os.system`, `exec`, `eval`, `ctypes`,
    `pickle` of untrusted data, and dynamic imports.
-4. Check environment and file access. The adapter may read proxy settings only, may write only to
-   a temporary directory, and must do no work at import time.
+   - Enforced: only listed standard-library modules, `httpx`, the types of
+     `sandbox_provider_spec.v1`, the package itself and the provider's allowed dependencies import;
+     the builtins and attributes that load code, read frames or walk objects by name are refused,
+     as are subprocesses, threads, blocking sleep, exits and assignment to anything imported.
+   - Review: use of an allowed library, or of an object Cloud passes in, for what a refused module
+     or call would do; changes to state that other requests share; loops that never yield, memory
+     use, blocking calls and tasks that outlive their request; code that behaves differently later
+     or hides what it does; and the code of each dependency (item 9).
+4. Check environment and file access, and import-time work. The adapter reads no environment
+   variable and no file, writes none, and does no work at import time.
+   - Enforced: the modules and builtins that reach files or the environment are refused; only
+     source files of the package are under `src/`; module and class bodies hold only imports,
+     definitions and assignments, whose calls are to a short list or to the package's own
+     functions.
+   - Review: what the package's own functions do when they are called at import; files and
+     settings that a library reads on its own (for example a `verify=` path); and the build
+     configuration in `pyproject.toml`, which must put into the wheel nothing but `src/`.
 5. Check credential handling. The token must never be logged, stored or sent to a host other than
    the provider's.
 6. If `pyproject.toml` or `uv.lock` changed, list the changed and newly added packages in the

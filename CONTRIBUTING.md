@@ -40,6 +40,10 @@ used (`source: usage`, no prices); see [Cost](https://github.com/boxrouter/sandb
 3. Run the SPS tester from `providers/<provider>/`, naming each credential field and the environment
    variable that holds it (as the template's README shows):
    `uv run --group tools sandbox-provider-spec test <provider> --credential <field>=<ENV_VAR>`.
+   Then, from the repository root, run the code checks that `checks.yml` runs on your pull request:
+   `uv run --locked python scripts/check_code.py <provider>`. These checks are BoxRouter's hosting
+   rules for adapters we run in our own service; they are not part of the SPS standard, so the
+   tester does not run them. [REVIEW.md](REVIEW.md) says what they refuse.
 4. Open a pull request. Keep the change inside that provider's folder. Leave `.github/CODEOWNERS`
    alone: it is regenerated from your `OWNERS` file after the merge, so open provider pull requests
    do not conflict with each other.

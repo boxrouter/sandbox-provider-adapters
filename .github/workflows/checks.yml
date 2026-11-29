@@ -25,6 +25,8 @@ jobs:
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
       - name: Static provider checks
         run: uv run --locked python scripts/check_provider.py --base "origin/$BASE_REF" --pr-author "$PR_AUTHOR"
+      - name: Code checks of each changed provider
+        run: uv run --locked python scripts/check_code.py --changed --base "origin/$BASE_REF"
       - name: The vendored spec wheels are published releases
         env:
           GH_TOKEN: ${{ github.token }}
