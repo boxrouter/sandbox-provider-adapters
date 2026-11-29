@@ -1,0 +1,159 @@
+"""The live suite's tester comes from a released spec, never the pull request's vendored wheel.
+
+`live.yml` once ran `sandbox-provider-spec test` from `pr/providers/<p>`'s environment, where
+`uv sync` had already installed the folder's `vendor/` wheel: the `uv pip install` that followed
+was a no-op, so a pull request chose the spec that judged it. These tests fail when the workflow
+runs the tester from the folder's environment again, and cover the scripts that keep every spec
+wheel a published release.
+"""
+
+import hashlib
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+wheel_tool = _load("latest_spec_wheel")
+wheel_check = _load("check_spec_wheels")
+
+
+def workflow() -> dict:
+    return yaml.safe_load((ROOT / ".github" / "workflows" / "live.yml").read_text())
+
+
+def steps(name: str) -> dict:
+    job = workflow()["jobs"][name]
+    return {step.get("name", ""): step for step in job["steps"]}
+
+
+def test_the_tester_runs_from_its_own_environment_not_the_provider_project() -> None:
+    run = steps("live")["Run the tester against the served adapter"]["run"]
+    # Everything after `set +e` is the tester invocation itself; the token encode above it
+    # deliberately stays on the provider's environment, whose serve decodes the token.
+    invocation = run.split("set +e", 1)[1]
+    assert '"$RUNNER_TEMP/tester/bin/python" -m sandbox_provider_spec' in invocation
+    assert '--project' not in invocation
+
+
+def test_the_tester_environment_installs_the_newest_release_wheel() -> None:
+    run = steps("live")["Install the provider and the tester"]["run"]
+    assert "latest_spec_wheel.py" in run
+    assert 'uv venv "$RUNNER_TEMP/tester"' in run
+    assert '"$RUNNER_TEMP/tester/bin/python"' in run
+    # The wheel path the script prints is what the tester environment installs.
+    assert "sandbox-provider-spec[http] @ file://$wheel" in run
+
+
+def test_the_wheel_script_is_fetched_from_main_like_the_proxy() -> None:
+    run = next(
+        step["run"]
+        for step in steps("live").values()
+        if "live_proxy.py?ref=" in step.get("run", "")
+    )
+    assert "latest_spec_wheel.py?ref=" in run
+
+
+def test_newest_wheel_is_the_highest_version_with_a_wheel() -> None:
+    def release(tag: str, *, wheel: bool = True, draft: bool = False) -> dict:
+        version = tag.removeprefix("v")
+        names = ["SHA256SUMS"]
+        if wheel:
+            names.append(f"sandbox_provider_spec-{version}-py3-none-any.whl")
+        return {
+            "tag_name": tag,
+            "draft": draft,
+            "assets": [
+                {"name": n, "browser_download_url": f"https://x/{tag}/{n}"} for n in names
+            ],
+        }
+
+    version, wheel_url, sums_url = wheel_tool.newest_wheel(
+        [release("v0.5.192"), release("v0.5.195"), release("v0.5.99"), release("v0.4.400")]
+    )
+    assert version == "0.5.195"
+    assert wheel_url.endswith("sandbox_provider_spec-0.5.195-py3-none-any.whl")
+    assert sums_url.endswith("SHA256SUMS")
+    with pytest.raises(SystemExit):
+        wheel_tool.newest_wheel([release("v0.6.0", draft=True), release("v0.5.9", wheel=False)])
+
+
+def test_check_sums_reads_the_release_sums_file() -> None:
+    text = "\n".join(
+        [
+            "a" * 64 + "  sandbox_provider_spec-0.5.1-py3-none-any.whl",
+            "b" * 64 + "  SOURCE.json",
+            "not a sum line",
+        ]
+    )
+    sums = wheel_tool.check_sums(text)
+    assert sums == {
+        "sandbox_provider_spec-0.5.1-py3-none-any.whl": "a" * 64,
+        "SOURCE.json": "b" * 64,
+    }
+
+
+def test_vendored_wheels_finds_provider_wheels_and_skips_templates(tmp_path: Path) -> None:
+    providers = tmp_path / "providers"
+    for name in ("one", "_template"):
+        folder = providers / name / "vendor"
+        folder.mkdir(parents=True)
+        (folder / "sandbox_provider_spec-0.5.1-py3-none-any.whl").write_bytes(b"w")
+    wheels = wheel_check.vendored_wheels(tmp_path)
+    assert [w.parent.parent.name for w in wheels] == ["one"]
+
+
+def test_release_sums_none_for_a_missing_tag_or_sums(monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing(url: str) -> bytes:
+        raise LookupError(f"{url}: HTTP 404")
+
+    monkeypatch.setattr(wheel_check, "get", missing)
+    assert wheel_check.release_sums("9.9.9") is None
+
+    def no_sums(url: str) -> bytes:
+        if "releases/tags" in url:
+            return b'{"assets": []}'
+        raise AssertionError(url)
+
+    monkeypatch.setattr(wheel_check, "get", no_sums)
+    assert wheel_check.release_sums("0.5.1") is None
+
+
+def test_the_repo_wheels_all_carry_release_names() -> None:
+    # checks.yml's wheel step then verifies each against the release's SHA256SUMS.
+    wheels = wheel_check.vendored_wheels(ROOT)
+    assert wheels, "no vendored wheels found under providers/"
+    for wheel in wheels:
+        assert wheel_check.WHEEL.match(wheel.name)
+
+
+def test_main_fails_on_a_doctored_wheel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    vendor = tmp_path / "providers" / "evil" / "vendor"
+    vendor.mkdir(parents=True)
+    (vendor / "sandbox_provider_spec-0.5.1-py3-none-any.whl").write_bytes(b"doctored")
+
+    def sums(url: str) -> bytes:
+        if "releases/tags" in url:
+            return (
+                b'{"assets": [{"name": "SHA256SUMS",'
+                b' "browser_download_url": "https://x/SHA256SUMS"}]}'
+            )
+        good = hashlib.sha256(b"the real wheel").hexdigest().encode()
+        return good + b"  sandbox_provider_spec-0.5.1-py3-none-any.whl\n"
+
+    monkeypatch.setattr(wheel_check, "get", sums)
+    monkeypatch.setattr(sys, "argv", ["check_spec_wheels.py", "--root", str(tmp_path)])
+    assert wheel_check.main() == 1
