@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+- Vendored SPS wheel 0.5.205 -> 0.10.17: the adapter now develops and tests against the release
+  Cloud serves, verified against the release's SHA256SUMS; `uv.lock` follows.
+
 ## 0.1.1
 
 - `create` no longer reads `secrets`, the request field SPS removed when write-only secrets on create were replaced by saved secrets selected with `secret_refs`. The check could only refuse a request that a current spec package never builds, and it crashed every create against SPS 0.10.
