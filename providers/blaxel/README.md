@@ -130,8 +130,7 @@ is the last report (46 tests passed; `contract.lifetime_ends` is `unsupported`, 
 private previews are not claimed yet; the two section tests need fixtures that the tester does not
 carry, so they are `not_run`, and so is the HTTP-only `terminal.v1.link_single_use`).
 `reports/tester-report-lifetime-extend.json` is the slow `facts.extendable_lifetime` test, which the
-default set leaves out and `reports/discovery.json` is the discovery snapshot that Cloud
-reads.
+default set leaves out.
 
 ## Layout
 

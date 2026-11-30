@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.12 — 2026-11-30
+
+- The wait-bound tests' description is self-contained.
+
+## 0.3.11 — 2026-11-30
+
+- The wheel no longer ships a discovery snapshot (`reports/prober-discovery.json`), since a provider's facts are
+read from its static discovery. The wire budgets state how long each operation may wait. New tests cover those
+bounds, and that asking a stated fact changes no create call (skipped until the spec release you test against
+has `sandbox_provider_spec.v1.testing`).
+
 ## 0.3.10
 
 - 0.3.10: documentation only. The README states why `pause_resume` stays unclaimed (Blaxel's control-plane record does not show 5 to 8 percent of the standbys the sandbox performs), the measured pause and resume times, and the host's 5 s quiet window; the traces and sample logs are kept with the Blaxel evidence. No code change.
