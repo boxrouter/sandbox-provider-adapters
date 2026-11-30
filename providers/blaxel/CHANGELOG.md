@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.14 — 2026-11-30
+
+- A create whose `previews.access` is `any` is no longer refused.
+
 ## 0.3.13 — 2026-11-30
 
 - An account's `discovery()` reads the subscription tier (`spec.subscription.tier` of `GET /accounts`)

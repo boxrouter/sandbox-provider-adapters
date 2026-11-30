@@ -1173,6 +1173,7 @@ def test_terminal_open_refuses_a_missing_directory_before_it_uploads_anything(
         {"processes": {"input": True, "cancel": True}},
         {"previews": {"access": "public", "ports": [3000]}},
         {"previews": {"access": ["public", "private"], "ports": [3000, 4000]}},
+        {"previews": {"access": "any", "ports": [3000]}},
     ],
 )
 def test_create_accepts_the_sections_it_serves(

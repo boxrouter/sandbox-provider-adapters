@@ -49,8 +49,8 @@ def fingerprint(request: CreateRequest) -> str:
 
 
 def _offers(value: object, wanted: str) -> bool:
-    """Whether a request value (one value or a list of them) accepts `wanted`."""
-    return wanted in value if isinstance(value, list) else value == wanted
+    """Whether a request value (one value, a list of them, or `any`) accepts `wanted`."""
+    return value == "any" or (wanted in value if isinstance(value, list) else value == wanted)
 
 
 def _refuse(message: str) -> SpsError:
