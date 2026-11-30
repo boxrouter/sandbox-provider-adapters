@@ -842,7 +842,27 @@ class RuncloudProvider(Provider):
         finally:
             for task in writes:
                 task.cancel()
+        await self._own_write(sandbox_id, path)
         return FileInfo(path=path, size=size)
+
+    async def _own_write(self, sandbox_id: str, path: str) -> None:
+        """Hand an uploaded file to the user commands run as. An /fs write lands root-owned,
+        and a sandbox whose image names a non-root user could not even append it."""
+        box = await self._box(sandbox_id)
+        if box.user is None:
+            return
+        res = await self._json(
+            "POST",
+            self._path(sandbox_id, "/exec"),
+            json={"cmd": ["chown", "--", box.user, path], "timeout_seconds": 30},
+            timeout=httpx.Timeout(40.0, connect=10.0),
+        )
+        if int(res.get("exit_code", 1)) != 0:
+            raise SpsError(
+                "provider_error",
+                "The file landed but could not be given to the sandbox's user",
+                outcome="unknown",
+            )
 
     async def _fs(self, sandbox_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         page = await self._json("POST", self._path(sandbox_id, "/fs"), json=body)

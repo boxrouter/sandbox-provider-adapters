@@ -64,6 +64,7 @@ class FakeRunCloud:
         self.old_agent = False  # a guest agent without its supervisor
         self.tombstones: dict[str, dict[str, Any]] = {}  # deleted registrations
         self.supervisors: list[str] = []  # the program of each exec
+        self.chowns: list[tuple[str, str]] = []  # (user, path) of each root chown
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.headers.get("authorization") != f"Bearer {TOKEN}":
@@ -186,6 +187,10 @@ class FakeRunCloud:
 
     def _exec(self, body: dict[str, Any], box: dict[str, Any]) -> httpx.Response:
         argv = [a.replace(ROOT, str(self.root)) for a in body["cmd"]]
+        if argv[0] == "chown":
+            # run.cloud's /exec runs as root; the fake records the ask instead of doing it.
+            self.chowns.append((argv[2], argv[3]))
+            return httpx.Response(200, json={"exit_code": 0, "stdout": "", "stderr": ""})
         self.supervisors.append(argv[0])
         if argv[0] == AGENT_SUPERVISOR:
             if self.old_agent:
@@ -439,6 +444,30 @@ def test_files_round_trip(cloud: FakeRunCloud) -> None:
         with pytest.raises(SpsError) as error:
             await p.files_write(sid, "/tmp/short", body_of(b"abc"), size=4)
         assert error.value.code == "invalid_request"
+
+    go(main())
+
+
+def test_files_write_hands_the_file_to_the_image_user(
+    cloud: FakeRunCloud, tmp_path: Path
+) -> None:
+    import os
+
+    async def main() -> None:
+        p = provider(cloud)
+        me = f"{os.getuid()}:{os.getgid()}"
+        config = ImageConfig(user=me, home=str(tmp_path), workdir=str(tmp_path))
+        source = OciSource(oci="docker.io/library/debian", digest=DIGEST, config=config)
+        image = await p.image_prepare(ImageRequest(source=source), idempotency_key="own")
+        box = await p.create(
+            CreateRequest(image={"provider_artifact": image.id}), idempotency_key="own-box"
+        )
+        await p.files_write(box.id, "/tmp/owned.bin", body_of(b"xy"), size=2)
+        assert cloud.chowns[-1] == (me, "/tmp/owned.bin")
+
+        _, root_id = await _created(cloud)
+        await p.files_write(root_id, "/tmp/plain.bin", body_of(b"z"), size=1)
+        assert cloud.chowns[-1] == (me, "/tmp/owned.bin")  # a root image asks for no chown
 
     go(main())
 

@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sps-provider-runcloud"
-version = "0.2.1"
+version = "0.2.2"
 description = "A 1.0 Provider over run.cloud microVM sandboxes"
 readme = "README.md"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
