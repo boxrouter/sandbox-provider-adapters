@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.5
+
+- Vendor the SPS 0.9.3 wheel (the newest release, replacing 0.7.12; its SHA-256 matches the release's `SHA256SUMS`); `uv.lock` follows. Written by `scripts/refresh_example_spec.py`.
+
 ## 0.4.4
 
 - State SPS `1.1`: prepared images are optional again, and the template still offers them.
