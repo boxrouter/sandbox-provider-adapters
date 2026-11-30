@@ -9,6 +9,8 @@ wheel a published release.
 
 import hashlib
 import importlib.util
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -184,3 +186,30 @@ def test_only_the_labelled_live_job_checks_out_fork_code_and_no_job_uses_a_cache
                 if options.get("allow-unsafe-pr-checkout"):
                     opted_in.append((path.name, name))
     assert opted_in == [("live.yml", "live")]
+
+
+@pytest.mark.parametrize(
+    ("need", "error", "passes"),
+    [
+        ("optional", "ResourceNotFoundException", True),
+        ("optional", "AccessDeniedException", True),
+        ("optional", "ThrottlingException", False),
+        ("required", "AccessDeniedException", False),
+    ],
+)
+def test_a_field_with_no_readable_secret_stops_the_job_only_when_it_matters(
+    tmp_path: Path, need: str, error: str, passes: bool
+) -> None:
+    aws = tmp_path / "aws"
+    aws.write_text(f'#!/bin/sh\necho "An error occurred ({error})" >&2\nexit 254\n')
+    aws.chmod(0o755)
+    (tmp_path / "fields.txt").write_text(f"endpoint {need}\n")
+    env = os.environ | {
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "PROVIDER": "example",
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_ENV": str(tmp_path / "env"),
+    }
+    script = steps("live")["Read BoxRouter's key for the provider"]["run"]
+    done = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+    assert (done.returncode == 0) is passes, done.stdout + done.stderr

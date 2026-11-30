@@ -169,8 +169,10 @@ jobs:
             name="BOXROUTER_PROVIDER_${id}_INTERNAL_${upper}"
             if ! value=$(aws secretsmanager get-secret-value --secret-id "$name" \
                 --query SecretString --output text 2>"$RUNNER_TEMP/aws-error.txt"); then
-              if [ "$need" = optional ] && grep -q ResourceNotFoundException "$RUNNER_TEMP/aws-error.txt"; then
-                echo "optional field $field has no secret; the adapter uses its default"
+              # The role may read only registered secrets, so AWS answers AccessDenied, not
+              # ResourceNotFound, for an optional field BoxRouter stores no value for.
+              if [ "$need" = optional ] && grep -qE 'ResourceNotFoundException|AccessDeniedException' "$RUNNER_TEMP/aws-error.txt"; then
+                echo "optional field $field has no secret this job may read; the adapter uses its default"
                 continue
               fi
               echo "cannot read the secret for field $field ($name)"
