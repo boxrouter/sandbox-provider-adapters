@@ -26,8 +26,10 @@ def declared(operation: str) -> int:
 from sps_provider_blaxel import (
     _DEPLOY_WAIT_S,
     _POLL_S,
+    _YOUNG_S,
     _STANDBY_POLL_CAP_S,
     _STANDBY_WAIT_S,
+    _WAKE_WAIT_S,
 )
 
 CALL = 60.0  # `httpx.Timeout(60.0, connect=10.0)`, __init__.py:187: the bound of every call
@@ -45,11 +47,16 @@ def test_create_is_the_prepared_image_reads_the_replay_the_wait_and_the_cold_rea
     assert math.ceil(WORKSPACE + image + replay) == declared("create")
 
 
-def test_pause_is_the_post_the_standby_window_with_its_resend_and_the_cold_reads() -> None:
-    # The last passing check is one pause before the window ends; it can send the resend (CALL),
-    # sleep once more and read once more (CALL).
+def test_pause_is_the_wake_wait_the_young_wait_the_post_and_the_standby_window() -> None:
+    # The record is read first, and a cold process reads the workspace before that; both are inside
+    # the wake wait's window, which starts before the first read. Its last passing check is one pause
+    # before the window ends: it sleeps once more and reads once more (CALL).
+    wake = (_WAKE_WAIT_S - _STANDBY_POLL_CAP_S) + _STANDBY_POLL_CAP_S + CALL
+    # then the wait for a sandbox's first 10 s, the standby POST (the address is known by then), and
+    # the window of the standby: its last passing check can send the resend (CALL), sleep once more
+    # and read once more (CALL).
     window = (_STANDBY_WAIT_S - _STANDBY_POLL_CAP_S) + CALL + _STANDBY_POLL_CAP_S + CALL
-    assert math.ceil(CALL + window + WORKSPACE + RUNTIME_URL) == declared("pause")
+    assert math.ceil(wake + _YOUNG_S + CALL + window) == declared("pause")
 
 
 def test_resume_is_the_call_the_record_read_after_a_404_and_the_cold_reads() -> None:

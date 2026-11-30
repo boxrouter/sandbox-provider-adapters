@@ -41,7 +41,7 @@ from sandbox_provider_spec.v1 import (
 from sandbox_provider_spec.v1.timing import in_lookup
 from test_additions import SANDBOX
 from test_additions import Fake as ImageFake
-from test_offline import FakeBlaxel
+from test_offline import EARLIER, FakeBlaxel
 
 from sps_provider_blaxel import BlaxelProvider, guest
 from sps_provider_blaxel.create_spec import sandbox_name
@@ -316,13 +316,14 @@ def test_a_create_that_is_still_deploying_polls_at_a_fixed_half_second(
 # -- pause and resume --------------------------------------------------------------------------
 
 
-def test_a_pause_is_the_standby_post_and_a_read_of_the_record_per_poll(
+def test_a_pause_is_a_read_the_standby_post_and_a_read_of_the_record_per_poll(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`pause`: one POST to the sandbox's host, then the record until its `state` is STANDBY (a
-    202 is not proof). The budget's 1 is the POST; each pause of the poll schedule (0.5 s,
-    doubling to 1 s) is followed by a read, so a standby is never looked for at once. A cold
-    object adds the one lookup."""
+    """`pause`: one read of the record (it says running), one POST to the sandbox's host, then the
+    record until its `state` is STANDBY (a 202 is not proof). The budget's 2 is the read and the
+    POST; each pause of the poll schedule (0.5 s, doubling to 1 s) is followed by a read, so a
+    standby is never looked for at once. The first read finds the address a cold object needs, so
+    no lookup is marked."""
     world.fake.standby_reads = 3
 
     async def scenario() -> Clock:
@@ -333,10 +334,45 @@ def test_a_pause_is_the_standby_post_and_a_read_of_the_record_per_poll(
     since = len(world.fake.requests)
     clock = asyncio.run(scenario())
     listed = exchanges(world.fake, world.box, since)
-    assert listed == ["POST /standby", *["GET /sandboxes/<box>"] * 4]  # API shape: 202 is not done
+    assert listed == ["GET /sandboxes/<box>", "POST /standby", *["GET /sandboxes/<box>"] * 4]
     assert clock.pauses == poll_pauses("pause", 4) == [0.5, 1.0, 1.0, 1.0]
     assert len(listed) == BUDGET["pause"] + len(clock.pauses)
-    assert not any(world.fake.marked[since:])  # none of it is a lookup on a warm object
+    assert not any(world.fake.marked[since:])  # none of it is a lookup
+    assert world.fake.stuck == []
+
+
+def test_a_pause_of_a_sandbox_that_is_asleep_is_one_read(world: World) -> None:
+    asyncio.run(world.provider.pause(world.box))
+    assert world.calls("pause[asleep]", world.provider.pause(world.box)) == ["GET /sandboxes/<box>"]
+    assert world.fake.stuck == []
+
+
+def test_a_pause_after_a_wake_reads_until_the_record_shows_it_and_then_sends_the_standby(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asyncio.run(world.provider.pause(world.box))
+    asyncio.run(world.provider.resume(world.box))
+    world.fake.sandboxes[world.box]["lastUsedAt"] = (
+        EARLIER  # the record still shows the old standby
+    )
+
+    async def scenario() -> Clock:
+        clock = Clock(monkeypatch)
+        await world.provider.pause(world.box)
+        return clock
+
+    since = len(world.fake.requests)
+    clock = asyncio.run(scenario())
+    listed = exchanges(world.fake, world.box, since)
+    first = listed.index("POST /standby")
+    # the first read and the polls before the POST show the old standby; each poll restarts the
+    # schedule after the POST, so the two waits are two runs of the same schedule
+    waits, polls = first - 1, len(listed) - first - 1
+    assert clock.pauses == poll_pauses("pause[after wake]", waits) + poll_pauses(
+        "pause[after wake]", polls
+    )
+    assert len(listed) == BUDGET["pause[after wake]"] + len(clock.pauses)
+    assert world.fake.stuck == []
 
 
 def test_a_pause_the_host_ignored_sends_the_standby_once_more_and_is_its_own_budget_key(
@@ -356,10 +392,10 @@ def test_a_pause_the_host_ignored_sends_the_standby_once_more_and_is_its_own_bud
     assert listed.count("POST /standby") == 2
     assert len(listed) == BUDGET["pause[resend]"] + len(clock.pauses)
     assert clock.pauses == poll_pauses("pause[resend]", len(clock.pauses))
-    assert sum(clock.pauses) >= 8  # the second request is past the host's quiet window
+    assert sum(clock.pauses) >= 10  # the second request is past the host's quiet window
 
 
-def test_a_standby_that_is_seen_at_the_first_read_is_the_post_and_one_read(
+def test_a_standby_that_is_seen_at_the_first_read_is_the_read_the_post_and_one_read(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world.fake.standby_reads = 0
@@ -371,7 +407,11 @@ def test_a_standby_that_is_seen_at_the_first_read_is_the_post_and_one_read(
 
     since = len(world.fake.requests)
     clock = asyncio.run(scenario())
-    assert exchanges(world.fake, world.box, since) == ["POST /standby", "GET /sandboxes/<box>"]
+    assert exchanges(world.fake, world.box, since) == [
+        "GET /sandboxes/<box>",
+        "POST /standby",
+        "GET /sandboxes/<box>",
+    ]
     assert clock.pauses == [0.5]
 
 
@@ -386,27 +426,37 @@ def test_a_resume_is_one_exchange_and_the_pause_after_it_reads_the_new_standby(
 
     asyncio.run(cycle())
     assert world.calls("resume", world.provider.resume(world.box)) == ["POST /resume"]
+    world.fake.sandboxes[world.box]["lastUsedAt"] = (
+        EARLIER  # the record still shows the old standby
+    )
     since = len(world.fake.requests)
-    asyncio.run(cycle())  # the second cycle costs what the first did
-    assert exchanges(world.fake, world.box, since) == ["POST /standby", "GET /sandboxes/<box>"]
+    asyncio.run(cycle())  # the second cycle waits for the record to show the wake first
+    listed = exchanges(world.fake, world.box, since)
+    assert listed.count("POST /standby") == 1 and listed[-1] == "GET /sandboxes/<box>"
     assert world.calls("resume", world.provider.resume(world.box)) == ["POST /resume"]
+    assert world.fake.stuck == []
 
 
-def test_a_cold_pause_and_resume_add_the_one_lookup_that_finds_the_address(world: World) -> None:
+def test_a_cold_pause_and_resume_add_the_account_read_and_no_lookup(world: World) -> None:
     world.fake.standby_reads = 0
-    lookups = ["GET /workspaces", "GET /sandboxes/<box>"]
     since = len(world.fake.requests)
     asyncio.run(world.cold().pause(world.box))
     listed = exchanges(world.fake, world.box, since)
-    assert listed == [*lookups, "POST /standby", "GET /sandboxes/<box>"]
-    marked = [e for e, m in zip(listed, world.fake.marked[since:], strict=True) if m]
-    assert (
-        marked == ["GET /sandboxes/<box>"]
-        and len(marked) == WIRE_BUDGET["operations"]["pause"]["lookup"]
-    )
+    # the record read that a pause starts with also finds the address: no second read, no lookup
+    assert listed == [
+        "GET /workspaces",
+        "GET /sandboxes/<box>",
+        "POST /standby",
+        "GET /sandboxes/<box>",
+    ]
+    assert not any(world.fake.marked[since:])
     since = len(world.fake.requests)
     asyncio.run(world.cold().resume(world.box))
-    assert exchanges(world.fake, world.box, since) == [*lookups, "POST /resume"]
+    assert exchanges(world.fake, world.box, since) == [
+        "GET /workspaces",
+        "GET /sandboxes/<box>",
+        "POST /resume",
+    ]
 
 
 def test_image_get_and_preview_link() -> None:
@@ -972,7 +1022,6 @@ def test_the_budget_declares_the_lookups_a_cold_call_adds(world: World, tmp_path
             [
                 "files_list",
                 "files_write[user]",
-                "pause",
                 "process_start",
                 "process_start[cwd]",
                 "process_start[user]",
@@ -993,7 +1042,6 @@ def test_the_budget_declares_the_lookups_a_cold_call_adds(world: World, tmp_path
             world.box, "/tmp/f", _body(b"abc"), size=3, user="root"
         ),
         "process_start": lambda p: p.process_start(world.box, ProcessStartRequest(argv=["x"])),
-        "pause": lambda p: p.pause(world.box),
         "resume": lambda p: p.resume(world.box),
         "process_start[cwd]": lambda p: p.process_start(
             world.box, ProcessStartRequest(argv=["x"], cwd="/dir")

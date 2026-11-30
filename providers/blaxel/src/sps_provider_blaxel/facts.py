@@ -8,7 +8,9 @@ limits are written here from Blaxel's public pages, with the date they were read
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
+from typing import cast
 
 from sandbox_provider_spec.v1 import (
     Discovery,
@@ -109,9 +111,14 @@ def cpu_of(memory_mib: int) -> float:
     return memory_mib / 2048  # https://docs.blaxel.ai/api-reference/compute/create-sandbox
 
 
-def build_discovery(offered_regions: Iterable[str] | None = None) -> Discovery:
+def build_discovery(
+    offered_regions: Iterable[str] | None = None, *, tier_2_or_higher: bool = True
+) -> Discovery:
     """Discovery for one account. `offered_regions` are the native region ids that the account's
-    `GET /locations` lists; a declared region that it omits is reported as unavailable."""
+    `GET /locations` lists; a declared region that it omits is reported as unavailable. An account
+    that has not shown `tier_2_or_higher` states nothing for the facts that this condition gates:
+    `within` accepts neither a number nor "unknown" under the static "unlimited", so leaving them
+    out is the one narrower answer, and `unmet_limits` still names the ceiling that holds."""
     offered = set(REGIONS if offered_regions is None else offered_regions)
     klass = SandboxClass(
         id=CLASS,
@@ -172,20 +179,17 @@ def build_discovery(offered_regions: Iterable[str] | None = None) -> Discovery:
                 },
             ],
             "terminal": [{}],
-            "hidden_secrets": [
-                {
-                    "rotates": "unknown",
-                    "scrubs_responses": False,
-                    "injection": "sets_header",
-                    "intercepts": "all_https",
-                    "transparent": False,
-                }
-            ],
             "user_selection": [{"commands": True, "files_write": True, "process_start": True}],
         },
         operations=OPERATIONS,
         unavailable_regions=tuple(region_id(r) for r in REGIONS if r not in offered),
     )
+    if not tier_2_or_higher:
+        needs = cast("Mapping[str, Sequence[str]]", klass.resources["needs"])
+        gated = {fact for fact, conditions in needs.items() if "tier_2_or_higher" in conditions}
+        klass = replace(
+            klass, resources={k: v for k, v in klass.resources.items() if k not in gated}
+        )
     return Discovery(
         spec_version="1.0",
         provider=ProviderInfo("blaxel", "Blaxel", "https://docs.blaxel.ai"),

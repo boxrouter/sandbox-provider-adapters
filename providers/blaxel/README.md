@@ -13,7 +13,7 @@ meets) and `custom_images` with `source: provider_artifact` (an image the worksp
 `files.exists`) and `lifetime.extend`. It also serves the 1.0 additions: commands, process starts
 and file writes as a named user (`user_selection`), exact output bytes (`run.base64`), prepared images
 (`image.*`), private and revocable previews (`preview.revoke`), `labels.update`, provider times on
-`get`, secrets on create (`hidden_secrets`), `account.cost` and the `created_at` hint of `cost`.
+`get`, `account.cost` and the `created_at` hint of `cost`.
 
 ## Credentials
 
@@ -51,7 +51,7 @@ refuses any other host before it sends the key.
 | `preview.link` | `POST /sandboxes/{name}/previews`, one public preview per port (`sps-<port>-public`); port 8080 is Blaxel's own and is refused |
 | `terminal.open` | `wss://<runtime host>/terminal/ws`, with the key in headers; see below |
 | `files.list`, `files.mkdir`, `files.remove`, `files.exists` | one short command in the sandbox each, see below |
-| `pause` | `POST /standby?force=true` on the runtime host, then `GET /sandboxes/{name}` until `state` is `STANDBY` (a read per pause of 0.5 s doubling to 1 s, at most 60 s; the POST is sent once more after 8 s if no standby is seen); see below |
+| `pause` | `POST /standby?force=true` on the runtime host, then `GET /sandboxes/{name}` until `state` is `STANDBY` (a read per pause of 0.5 s doubling to 1 s, at most 60 s; the record is read first, and the POST is sent only when it says running; once more after 10 s if no standby is seen); see below |
 | `resume` | `POST /resume` on the runtime host, one call |
 | `lifetime.extend` | `PUT /sandboxes/{name}` with a new `ttl` (the age so far plus the time asked, plus 5 s for the call); a sandbox with no ttl is returned unchanged |
 
@@ -65,16 +65,25 @@ through Blaxel as JSON text, so bytes that are not UTF-8 are replaced.
 
 **Pause and resume (not claimed).** The package serves `pause` and `resume`, but `pause_resume` is not claimed since 2026-11-23: the calls are in the `sandbox-api` of 0.2.78 and later, and images prepared by this adapter carried 0.2.74 (every sandbox made from one answers 404 to `/standby`). Blaxel's standby freezes the guest (memory, processes and files stay; the clock
 catches up on resume). `POST /standby` answers 202 before the standby, so `pause` reads the record's
-`state` (not `status`, which stays `DEPLOYED`) until it is `STANDBY`. The host ignores a standby request
-in the first seconds of a sandbox's life; such a sandbox still stands by on its own about 15 s after its
-last request. A request to a sandbox already in standby wakes it, and the host does not put it back within its quiet window, so the request is sent once more if no standby is seen 8 s after it (only a STANDBY dated at or after that second request counts then; the record's `lastUsedAt` is the time of the last request to the host, in whole seconds, and a real standby carries its request's own second, so the comparison is `>=`. A record that already showed the resend's second while its state still said STANDBY from before the wake would be taken for the pause: narrow, never seen live): a pause of a young or already-paused sandbox can take 7 to 16 s (up to 22 s without the resend). The
-record's `state` lags a resume by 3 to 5 s, so an object that sent a resume reads an earlier standby's
-record as running (it forgets the resume once the record has caught up, and after a minute); a read from
-another object reports Blaxel's `state` as it is. **Limit:** the ttl counts the standby
+`state` (not `status`, which stays `DEPLOYED`) until it is `STANDBY`. The record's `state` lags a wake by
+1.4 to 5.4 s (live 2026-11-24), and a standby request that arrives before the wake reaches the record is
+overwritten by the late RUNNING: the guest is frozen and the record says running for good (11 of 24 sent within
+seconds of a wake, 3 of 8 sent to a sandbox that was already asleep, 0 of 30 sent once the record showed it
+running). A request to a sandbox whose record says STANDBY also wakes it, so `pause` reads the record first:
+STANDBY with no request of this object newer than `lastUsedAt` is returned as paused with nothing sent; STANDBY
+with a newer request (a resume, an exec, a file call: the object remembers Blaxel's `Date` of each) waits until
+the record shows the wake; a running sandbox gets the standby once it is 10 s old (the host ignores a standby in
+a sandbox's first 10 s and within 5 s of its previous request), and the request is sent once more if no standby
+is seen 10 s after it (only a STANDBY dated at or after that request counts, the record's `lastUsedAt` being the
+time of the last request to the host in whole seconds, so the comparison is `>=`). A wake sent by another
+provider object inside the lag is unknown to this one, which then returns an awake sandbox as paused. For the
+same reason an object that sent a request reads an earlier standby's record as running (it forgets the request
+once the record has caught up, and after a minute); a read from another object reports Blaxel's `state` as it
+is. **Limit:** the ttl counts the standby
 (`counts_paused_time` stays true), so a pause longer than the lifetime left ends with Blaxel destroying the
 sandbox while Cloud still shows it paused.
 
-**Why `pause_resume` is not claimed (measured 2026-11-23).** Pause and resume exist in `sandbox-api` from
+**Why `pause_resume` is not claimed (measured 2026-11-23; cause of the missing standbys found 2026-11-24, see above; claimed again only after a live run through Cloud).** Pause and resume exist in `sandbox-api` from
 0.2.78 and work through BoxRouter on the prepared image (sandbox-api 0.2.81: guest frozen, same PID, counter
 stopped, two cycles; evidence in `sandbox-provider-spec/providers/blaxel/pause-20261123/`). The claim is
 withheld because in 5 to 8 percent of pauses Blaxel's control-plane record never shows the standby that the

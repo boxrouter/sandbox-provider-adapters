@@ -8,9 +8,10 @@ A sandbox's port is reached through a preview, one per port and access mode, nam
 - a public preview is the preview's URL, which needs no credential;
 - a private preview is the same URL plus a token that Blaxel mints for it, which expires; the
   link carries it in the query (`bl_preview_token`), and `X-Blaxel-Preview-Token` takes it too;
-- a link's `id` is `<preview>` for a public one and `<preview>/<token>` for a private one. Revoking a
-  private link deletes its token, so other links of the port stay; revoking a public one deletes
-  the preview, which ends every public link of that port.
+- a link's `id` is `<preview>` for a public one and `<preview>.<token>` for a private one (a preview
+  name holds no `.`; an older `<preview>/<token>`, which the spec's id pattern refuses, still
+  revokes). Revoking a private link deletes its token, so other links of the port stay; revoking a
+  public one deletes the preview, which ends every public link of that port.
 """
 
 from __future__ import annotations
@@ -107,7 +108,7 @@ async def link(
         url=f"{url}?{QUERY}={quote(token, safe='')}",
         headers={HEADER: token},
         expires_at=expires,
-        id=f"{name}/{token_name}",
+        id=f"{name}.{token_name}",
         access="private",
         credential="link",
     )
@@ -116,7 +117,7 @@ async def link(
 async def revoke(p: BlaxelProvider, sandbox_id: str, preview_id: str) -> None:
     """End the link. Blaxel answers 404 for a preview or token that is already gone, and that
     succeeds."""
-    name, _, token = preview_id.partition("/")
+    name, _, token = preview_id.partition("/" if "/" in preview_id else ".")
     if not name.startswith("sps-"):
         raise SpsError("not_found", "Blaxel holds no such preview")
     where = f"{_where(sandbox_id)}/{quote(name, safe='')}"

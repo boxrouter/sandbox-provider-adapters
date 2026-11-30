@@ -13,8 +13,8 @@ import asyncio
 from typing import Any
 
 import pytest
-from sandbox_provider_spec.v1 import CreateRequest, SpsError, waiting
-from test_offline import EARLIER, NOW, FakeBlaxel
+from sandbox_provider_spec.v1 import CreateRequest, RunRequest, SpsError, waiting
+from test_offline import EARLIER, NOW, FakeBlaxel, _chunks
 
 from sps_provider_blaxel import BlaxelProvider
 
@@ -68,35 +68,35 @@ def test_a_resume_is_one_call_and_get_reads_running_before_the_control_plane_cat
     assert asyncio.run(sandbox.provider.get(sandbox.box)).state == "running"
 
 
-def test_a_remembered_resume_is_dropped_once_a_read_no_longer_needs_it(
+def test_a_remembered_request_is_dropped_once_a_read_no_longer_needs_it(
     sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     asyncio.run(sandbox.provider.pause(sandbox.box))
     asyncio.run(sandbox.provider.resume(sandbox.box))
-    assert len(sandbox.provider._resumed) == 1
+    assert len(sandbox.provider._sent) == 1
     for _ in range(sandbox.fake.resume_reads + 1):  # the lag ends: the record says RUNNING
         asyncio.run(sandbox.provider.get(sandbox.box))
-    assert sandbox.provider._resumed == {}
+    assert sandbox.provider._sent == {}
 
 
-def test_a_remembered_resume_is_dropped_after_a_minute_and_by_a_pause(
+def test_a_remembered_request_is_dropped_after_a_minute_and_by_a_pause(
     sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def scenario() -> None:
         provider = sandbox.provider
         await provider.pause(sandbox.box)
         await provider.resume(sandbox.box)
-        assert len(provider._resumed) == 1
+        assert len(provider._sent) == 1
         loop = asyncio.get_running_loop()
         real = loop.time
         monkeypatch.setattr(loop, "time", lambda: real() + 61)
         other = (await provider.create(CreateRequest(), idempotency_key="k-other")).id
         await provider.resume(other)  # any resume forgets what is older than a minute
-        assert set(provider._resumed) == {other}
+        assert set(provider._sent) == {other}
         await provider.pause(sandbox.box)
         await provider.resume(sandbox.box)
         await provider.pause(sandbox.box)  # a pause ends the need as well
-        assert sandbox.box not in provider._resumed
+        assert sandbox.box not in provider._sent
 
     asyncio.run(scenario())
 
@@ -119,10 +119,13 @@ def test_a_second_pause_is_not_answered_by_the_standby_of_the_first(sandbox: San
     assert again.state == "paused"
     assert sandbox.fake.sandboxes[sandbox.box]["lastUsedAt"] == NOW
     listed = sandbox.sent(since)
-    # one POST, then reads until the new standby (the stale ones do not end the wait)
-    assert listed[0] == "POST /standby"
-    assert len(listed) - 1 > sandbox.fake.standby_reads
-    assert set(listed[1:]) == {"GET /sandboxes/<box>"}
+    # reads until the record shows the wake, one POST, then reads until the new standby (the stale
+    # ones do not end the wait)
+    first = listed.index("POST /standby")
+    assert first == 4 and listed.count("POST /standby") == 1
+    assert len(listed) - first - 1 > sandbox.fake.standby_reads
+    assert set(listed[:first] + listed[first + 1 :]) == {"GET /sandboxes/<box>"}
+    assert sandbox.fake.stuck == []
 
 
 def test_two_cycles_keep_a_running_process_and_its_files(sandbox: Sandbox) -> None:
@@ -167,20 +170,73 @@ def test_a_pause_the_host_ignores_is_sent_once_more_after_the_quiet_window(
     clock = asyncio.run(scenario())
     listed = sandbox.sent(since)
     assert listed.count("POST /standby") == 2  # the second one stood
-    assert listed[0] == "POST /standby"
-    resend_at = listed.index("POST /standby", 1)
-    assert sum(clock.pauses[: resend_at - 1]) >= 8  # past the host's quiet window
+    assert listed[0] == "GET /sandboxes/<box>"  # the record is read before anything is sent
+    first = listed.index("POST /standby")
+    resend_at = listed.index("POST /standby", first + 1)
+    assert sum(clock.pauses[: resend_at - first - 1]) >= 10  # past the host's quiet window
+    assert sandbox.fake.stuck == []
 
 
-def test_a_pause_of_a_sandbox_already_in_standby_that_the_host_wakes_and_does_not_put_back(
+def test_a_pause_of_a_sandbox_that_is_asleep_sends_nothing(sandbox: Sandbox) -> None:
+    """Live 2026-11-24: a standby request to a sandbox whose record shows STANDBY wakes it, and
+    the record then ends RUNNING for good (5 of 8). The record is read, and that is all."""
+    asyncio.run(sandbox.provider.pause(sandbox.box))
+    since = len(sandbox.fake.requests)
+    assert asyncio.run(sandbox.provider.pause(sandbox.box)).state == "paused"
+    assert sandbox.sent(since) == ["GET /sandboxes/<box>"]
+    other = BlaxelProvider({"api_key": "key-1"}, transport=sandbox.fake.transport())
+    since = len(sandbox.fake.requests)
+    assert asyncio.run(other.pause(sandbox.box)).state == "paused"  # a cold object: one read too
+    assert sandbox.sent(since)[-1] == "GET /sandboxes/<box>"
+    assert "POST /standby" not in sandbox.sent(since)
+    assert sandbox.fake.stuck == []
+
+
+async def _read_file(provider: BlaxelProvider, box: str) -> None:
+    await provider.files_write(box, "/tmp/a", _chunks(b"x"), size=1)
+    stream = await provider.files_read(box, "/tmp/a")
+    async for _ in stream.chunks:
+        pass
+
+
+def _wake(sandbox: Sandbox, how: str) -> None:
+    """Wake a paused sandbox by a call that goes to its host, as the record then lags it: the
+    guest runs, and the record shows the old standby for three reads."""
+    provider = sandbox.provider
+    if how == "resume":
+        asyncio.run(provider.resume(sandbox.box))
+    elif how == "run":
+        asyncio.run(provider.run(sandbox.box, RunRequest(argv=["echo", "hi"])))
+    else:
+        asyncio.run(_read_file(provider, sandbox.box))
+    record = sandbox.fake.sandboxes[sandbox.box]
+    sandbox.fake.resume_for.pop(sandbox.box, None)
+    record.update(state="RUNNING", lastUsedAt=NOW)
+    old = {"state": "STANDBY", "lastUsedAt": EARLIER}
+    sandbox.fake.scripted = [old, old, old]
+
+
+@pytest.mark.parametrize("how", ["resume", "run", "files_read"])
+def test_a_pause_after_a_wake_waits_for_the_record_to_show_it_before_the_standby(
+    sandbox: Sandbox, how: str
+) -> None:
+    asyncio.run(sandbox.provider.pause(sandbox.box))
+    _wake(sandbox, how)
+    since = len(sandbox.fake.requests)
+    assert asyncio.run(sandbox.provider.pause(sandbox.box)).state == "paused"
+    listed = sandbox.sent(since)
+    first = listed.index("POST /standby")
+    assert first == 4  # the first read and two more show the old standby, the fourth RUNNING
+    assert set(listed[:first]) == {"GET /sandboxes/<box>"}
+    assert listed.count("POST /standby") == 1
+    assert sandbox.fake.stuck == []
+
+
+def test_a_pause_waits_out_a_sandbox_first_ten_seconds(
     sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Live 2026-11-23: a standby request to a sandbox in standby woke it; one holding a
-    keep-alive process then stayed running. The record read STANDBY (the old one) and then
-    RUNNING; the second request puts it back."""
-    asyncio.run(sandbox.provider.pause(sandbox.box))
-    sandbox.fake.sandboxes[sandbox.box]["lastUsedAt"] = EARLIER  # an idle standby of before
-    sandbox.fake.ignored_standbys = 1
+    """The host ignores a standby in the first 10 s: wait, never refuse."""
+    sandbox.fake.sandboxes[sandbox.box]["metadata"]["createdAt"] = "2026-11-21T01:21:27Z"  # 3 s
 
     async def scenario() -> Virtual:
         clock = Virtual(monkeypatch)
@@ -188,9 +244,11 @@ def test_a_pause_of_a_sandbox_already_in_standby_that_the_host_wakes_and_does_no
         return clock
 
     since = len(sandbox.fake.requests)
-    asyncio.run(scenario())
-    assert sandbox.sent(since).count("POST /standby") == 2
-    assert sandbox.fake.sandboxes[sandbox.box]["lastUsedAt"] == NOW
+    clock = asyncio.run(scenario())
+    listed = sandbox.sent(since)
+    assert listed.count("POST /standby") == 1  # no resend
+    assert clock.pauses[0] == pytest.approx(7)
+    assert sandbox.fake.stuck == []
 
 
 def test_a_standby_the_resend_woke_is_not_the_answer_a_late_first_standby_gives(
@@ -205,7 +263,7 @@ def test_a_standby_the_resend_woke_is_not_the_answer_a_late_first_standby_gives(
     running = {"state": "RUNNING", "lastUsedAt": "2026-11-21T01:21:00.000Z"}
     late_first = {"state": "STANDBY", "lastUsedAt": "2026-11-21T01:21:31.000Z"}
     after_resend = {"state": "STANDBY", "lastUsedAt": "2026-11-21T01:21:50.000Z"}
-    sandbox.fake.scripted = [running] * 10 + [late_first, late_first, after_resend]
+    sandbox.fake.scripted = [running] * 12 + [late_first, late_first, after_resend]
 
     async def scenario() -> None:
         Virtual(monkeypatch)
@@ -215,7 +273,7 @@ def test_a_standby_the_resend_woke_is_not_the_answer_a_late_first_standby_gives(
     asyncio.run(scenario())
     listed = sandbox.sent(since)
     assert listed.count("POST /standby") == 2
-    assert listed.count("GET /sandboxes/<box>") == 13  # the two stale STANDBY reads were refused
+    assert listed.count("GET /sandboxes/<box>") == 15  # the two stale STANDBY reads were refused
     assert sandbox.fake.scripted == []
 
 
@@ -253,7 +311,9 @@ def test_a_failed_read_after_the_standby_was_accepted_is_unknown(
 ) -> None:
     import httpx
 
-    sandbox.fake.fail_next[f"GET /v0/sandboxes/{sandbox.box}"] = httpx.Response(
+    key = f"GET /v0/sandboxes/{sandbox.box}"
+    sandbox.fake.fail_skip[key] = 1  # the read before the standby passes; the one after fails
+    sandbox.fake.fail_next[key] = httpx.Response(
         status, json={"error": "no"}, headers={"date": "Sat, 21 Nov 2026 01:21:30 GMT"}
     )
     with pytest.raises(SpsError) as raised:
@@ -313,7 +373,7 @@ def test_a_refused_standby_request_is_one_error_and_no_polling(
     with pytest.raises(SpsError) as raised:
         asyncio.run(sandbox.provider.pause(sandbox.box))
     assert raised.value.code == code
-    assert sandbox.sent(since) == ["POST /standby"]
+    assert sandbox.sent(since) == ["GET /sandboxes/<box>", "POST /standby"]
 
 
 def test_a_sandbox_api_without_standby_makes_a_pause_unsupported_not_a_provider_error(
@@ -329,7 +389,7 @@ def test_a_sandbox_api_without_standby_makes_a_pause_unsupported_not_a_provider_
     assert (raised.value.code, raised.value.outcome) == ("unsupported", "failed")
     assert "0.2.78" in raised.value.message and "prepare the image again" in raised.value.message
     # the call, then the record that tells a missing call from a missing sandbox
-    assert sandbox.sent(since) == ["POST /standby", "GET /sandboxes/<box>"]
+    assert sandbox.sent(since) == ["GET /sandboxes/<box>", "POST /standby", "GET /sandboxes/<box>"]
 
 
 def test_a_sandbox_api_without_resume_still_woke_the_sandbox_so_a_resume_succeeds(
@@ -375,3 +435,32 @@ def test_the_pause_that_keeps_memory_is_not_claimed() -> None:
     klass = BlaxelProvider.static_discovery().classes[0]
     assert "pause_resume" not in klass.gates
     assert klass.lifetime_timer["counts_paused_time"] is True
+
+
+def test_get_after_an_exec_that_woke_the_sandbox_reads_running(sandbox: Sandbox) -> None:
+    """Every request to the host is remembered, not only a resume: the record still shows the old
+    standby for a few seconds after an exec woke the sandbox."""
+    asyncio.run(sandbox.provider.pause(sandbox.box))
+    _wake(sandbox, "run")
+    assert asyncio.run(sandbox.provider.get(sandbox.box)).state == "running"
+
+
+def test_a_wake_that_never_reaches_the_record_is_a_failed_timeout_with_nothing_sent(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asyncio.run(sandbox.provider.pause(sandbox.box))
+    asyncio.run(sandbox.provider.resume(sandbox.box))
+    old = {"state": "STANDBY", "lastUsedAt": EARLIER}
+    sandbox.fake.sandboxes[sandbox.box].update(old)
+    sandbox.fake.resume_for.pop(sandbox.box, None)  # the record never catches up
+
+    async def scenario() -> None:
+        Virtual(monkeypatch)
+        with pytest.raises(SpsError) as raised:
+            await sandbox.provider.pause(sandbox.box)
+        assert (raised.value.code, raised.value.outcome) == ("timeout", "failed")
+
+    since = len(sandbox.fake.requests)
+    asyncio.run(scenario())
+    assert "POST /standby" not in sandbox.sent(since)
+    assert sandbox.fake.stuck == []

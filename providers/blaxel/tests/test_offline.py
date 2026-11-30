@@ -93,6 +93,7 @@ class FakeBlaxel:
         self.metrics: list[dict[str, Any]] = []
         self.runtime_url: str | None = None  # overrides the runtime URL of a new sandbox
         self.fail_next: dict[str, httpx.Response] = {}
+        self.fail_skip: dict[str, int] = {}
         self.updates: list[dict[str, Any]] = []
         self.deleted: list[str] = []
         self.stdin: dict[str, bytes] = {}
@@ -105,6 +106,11 @@ class FakeBlaxel:
         self.standby_reads = 2
         self.resume_reads = 3
         self.ignored_standbys = 0  # the next N standby requests are answered 202 and ignored
+        # Blaxel's record order (live 2026-11-24): a standby request that arrives while the record
+        # shows STANDBY wakes the sandbox first, and the record then ends RUNNING for good with
+        # the guest frozen. Every sandbox that a request put in that state is listed here; no
+        # pause test may leave one.
+        self.stuck: list[str] = []
         # A sandbox-api older than 0.2.78 (the pin of prepared images until 0.3.5) has no
         # `/standby` and no `/resume`: the host answers 404 to both.
         self.old_sandbox_api = False
@@ -124,7 +130,10 @@ class FakeBlaxel:
         self.requests.append(request)
         key = f"{request.method} {request.url.path}"
         if key in self.fail_next:
-            return self.fail_next.pop(key)
+            if self.fail_skip.get(key, 0) > 0:  # let this many calls through first
+                self.fail_skip[key] -= 1
+            else:
+                return self.fail_next.pop(key)
         if request.url.host == "api.blaxel.ai":
             return self.control(request)
         return self.runtime(request)
@@ -232,12 +241,13 @@ class FakeBlaxel:
         if path == "/standby" and method == "POST":
             assert request.url.params["force"] == "true"
             record = self.sandboxes.get(name)
-            if self.ignored_standbys > 0:
+            if record is not None and record.get("state") == "STANDBY":
+                # the request woke a sandbox that the record shows asleep, and no standby followed
+                self.stuck.append(name)
+                record.update(state="RUNNING", lastUsedAt=NOW)
+                self.resume_for.pop(name, None)
+            elif self.ignored_standbys > 0:
                 self.ignored_standbys -= 1
-                if record is not None and record.get("state") == "STANDBY":
-                    # the request woke a sandbox in standby, and no standby followed
-                    record.update(state="RUNNING", lastUsedAt=NOW)
-                    self.resume_for.pop(name, None)
             elif record is not None:
                 self.standby_for[name] = self.standby_reads
                 self.resume_for.pop(name, None)  # the sandbox runs again, whatever the record says
@@ -694,15 +704,7 @@ def test_discovery_claims_the_sections_it_serves(provider: BlaxelProvider) -> No
         {"commands": True, "files_write": True, "process_start": True}
     ]
     assert klass.gates["terminal"] == [{}]
-    assert klass.gates["hidden_secrets"] == [
-        {
-            "rotates": "unknown",
-            "scrubs_responses": False,
-            "injection": "sets_header",
-            "intercepts": "all_https",
-            "transparent": False,
-        }
-    ]
+    assert "hidden_secrets" not in klass.gates
     assert set(klass.operations) == {
         "files.list",
         "files.mkdir",

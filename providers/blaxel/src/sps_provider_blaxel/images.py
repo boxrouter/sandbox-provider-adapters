@@ -503,7 +503,14 @@ async def prepare(
             resp = await p.ctl_raw("POST", "/sandboxes", params={"upload": "true"}, json=body)
         if resp.status_code >= 400:
             raise wire.failure(resp, "the image build")
-        await p.upload(resp.headers.get("x-blaxel-upload-url"), archive)
+        try:
+            await p.upload(resp.headers.get("x-blaxel-upload-url"), archive)
+        except SpsError as error:
+            if error.outcome == "failed":
+                # No build can start, and the record would read as preparing until BUILD_LIMIT_S
+                # for every retry with this key. A transport error keeps it: the bytes may have landed.
+                await _drop(p, name)
+            raise
     finally:
         archive.close()
     native = await _native(p, name)
@@ -512,11 +519,22 @@ async def prepare(
     return await _prepared(p, native)
 
 
+async def _drop(p: BlaxelProvider, name: str) -> None:
+    """Delete a build record whose upload was refused or rejected. Best effort: the error that
+    the caller raises next is the definite answer either way."""
+    try:
+        await p.ctl_raw("DELETE", f"/sandboxes/{quote(name, safe='')}")
+    except SpsError:
+        return
+
+
 def upload_target(url: str | None, allowed: tuple[str, ...]) -> str:
     """The presigned URL of Blaxel's build upload, refused unless it is an HTTPS host that the
     manifest names: it is the one place this adapter sends bytes to a host that Blaxel chose."""
     parts = urlsplit(url) if url else None
     if parts is None or parts.scheme != "https" or parts.hostname not in allowed:
-        raise SpsError("provider_error", "Blaxel gave no usable upload address", outcome="unknown")
+        raise SpsError(
+            "provider_error", "Blaxel named an upload host that this adapter does not declare"
+        )
     assert url is not None
     return url

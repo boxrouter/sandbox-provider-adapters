@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import posixpath
+import re
 import shlex
 from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from contextlib import AsyncExitStack
@@ -112,13 +113,20 @@ _DEPLOY_WAIT_S = 120
 # at ages 1, 4, 8 and 11 s); such a sandbox still goes to standby on its own about 15 s after its
 # last request, which live took up to 22 s. So the wait is long enough for that, and no request
 # is sent twice.
-_RESUMED_KEEP_S = 60  # how long a resume is remembered: Blaxel's `state` lags it by 3 to 5 s
+_SENT_KEEP_S = 60  # how long a host request is remembered: Blaxel's record lags it by 1.4 to 5.4 s
 _STANDBY_POLL_FIRST_S = 0.5
 _STANDBY_POLL_CAP_S = 1.0
 _STANDBY_WAIT_S = 60
-# The host ignores a standby request within 5 s of the sandbox's previous one, so a request is sent
-# once more when none has taken effect this long after the first (a standby takes 2.8 to 6.9 s).
-_RESEND_AFTER_S = 8
+# How long `pause` waits for the record to show a wake before it sends the standby. A wake reaches
+# the record 1.4 to 5.4 s after the request (12 gated trials, live 2026-11-24, median 3.2 s), so 50 s
+# is ample, and it keeps `pause`'s declared bound (`wire-budget.json` `max_s`) at 360 s.
+_WAKE_WAIT_S = 50
+# The host ignores a standby request in a sandbox's first 10 s, and within 5 s of the sandbox's
+# previous request (Blaxel's sandbox-api, `system.go`), so a standby waits until the sandbox is this
+# old, and is sent once more when none has taken effect this long after the first: a standby takes
+# 1.8 to 6.9 s to reach the record, and a resend to a sandbox that is already in standby wakes it.
+_YOUNG_S = 10
+_RESEND_AFTER_S = 10
 # Blaxel's hourly metrics: a sandbox's cost is read from the hour it was created to the hour it
 # ended, in windows of at most seven days. A figure counts as final this long after the end
 # (`facts.COST_FINAL_WITHIN_S`): live through Cloud on 2026-11-23, every bucket of 40 sandboxes
@@ -170,6 +178,20 @@ def _accepted(error: SpsError) -> SpsError:
         )
 
 
+_TIER = re.compile(r"tier_(\d+)")
+
+
+def _tier_2_or_higher(accounts: object) -> bool:
+    """Whether `GET /accounts` shows one account whose subscription tier is `tier_2` or above, and
+    only then. Anything else, a tier that is not `tier_<n>` included, counts as below."""
+    account = accounts[0] if isinstance(accounts, list) and len(accounts) == 1 else None
+    spec = account.get("spec") if isinstance(account, dict) else None
+    subscription = spec.get("subscription") if isinstance(spec, dict) else None
+    tier = subscription.get("tier") if isinstance(subscription, dict) else None
+    found = _TIER.fullmatch(tier) if isinstance(tier, str) else None
+    return found is not None and int(found[1]) >= 2
+
+
 class BlaxelProvider(Provider):
     """A 1.0 provider over Blaxel's sandbox API."""
 
@@ -197,12 +219,13 @@ class BlaxelProvider(Provider):
         self._resolved: dict[str, str] = {}
         self._image_users: dict[str, str] = {}
         self._users: dict[str, str] = {}
-        # Blaxel's own time (its `Date`) at each `POST /resume` this object sent. The record's
-        # `state` still says STANDBY for 3 to 5 s after a resume (live 2026-11-23), so a STANDBY
-        # record whose `lastUsedAt` is older than this time is the earlier standby's, not a pause.
-        # An entry is dropped as soon as a read no longer needs it (see `_woken`) and never kept
-        # past `_RESUMED_KEEP_S`: the lag it covers is 3 to 5 s.
-        self._resumed: dict[str, tuple[datetime, float]] = {}
+        # Blaxel's own time (its `Date`) at the latest request this object sent to each sandbox's
+        # host: a resume, an exec, a file call, a standby. The record's `state` lags such a request
+        # by 1.4 to 5.4 s (live 2026-11-24), so a STANDBY record whose `lastUsedAt` is older than
+        # this time is the earlier standby's: the sandbox runs, and a standby sent now would be
+        # overwritten by the wake's late RUNNING. An entry is dropped as soon as a read no longer
+        # needs it (see `_woken`) and never kept past `_SENT_KEEP_S`.
+        self._sent: dict[str, tuple[datetime, float]] = {}
 
     # -- transport ------------------------------------------------------------
 
@@ -291,18 +314,30 @@ class BlaxelProvider(Provider):
             if resp.status_code != 502 or not retry or pause is None:
                 break
             await waiting.pause(pause)
+        self._note_request(sandbox_id, resp)
         if resp.status_code >= 400 and not raw:
             raise wire.failure(resp, what)
         return resp
 
+    def _note_request(self, sandbox_id: str, resp: httpx.Response) -> None:
+        """Remember Blaxel's own time of a request that reached the sandbox's host."""
+        self._forget_old_requests()
+        sent = wire.http_date(resp.headers.get("date"))
+        if sent is not None:
+            self._sent[sandbox_id] = (sent, asyncio.get_running_loop().time())
+
     # -- sandboxes --------------------------------------------------------------
 
     async def _native(self, sandbox_id: str) -> dict[str, Any]:
+        return (await self._read(sandbox_id))[0]
+
+    async def _read(self, sandbox_id: str) -> tuple[dict[str, Any], datetime | None]:
+        """A sandbox's record and Blaxel's own time at the reply."""
         if sandbox_id.startswith(images.PREFIX):  # an image's record is no sandbox of the caller's
             raise SpsError("not_found", "The sandbox: not found")
         resp = await self._ctl("GET", f"/sandboxes/{quote(sandbox_id, safe='')}", "the sandbox")
         native: dict[str, Any] = resp.json()
-        return native
+        return native, wire.http_date(resp.headers.get("date"))
 
     @staticmethod
     def _to_sandbox(native: dict[str, Any]) -> Sandbox:
@@ -359,7 +394,15 @@ class BlaxelProvider(Provider):
         # GET /locations lists the regions that this account can use.
         resp = await self._ctl("GET", "/locations", "the region list")
         regions = [r["region"] for r in resp.json() if isinstance(r, dict) and r.get("region")]
-        return build_discovery(regions)
+        return build_discovery(regions, tier_2_or_higher=await self._reaches_tier_2())
+
+    async def _reaches_tier_2(self) -> bool:
+        """Whether the account's subscription tier (`GET /accounts`) is `tier_2` or above. A read
+        that fails counts as below: the narrower answer is the safe one."""
+        try:
+            return _tier_2_or_higher((await self._ctl("GET", "/accounts", "the account")).json())
+        except (SpsError, ValueError):
+            return False
 
     async def create(self, request: CreateRequest, *, idempotency_key: str) -> Sandbox:
         # POST /sandboxes. The name is the key's digest, so a replay is Blaxel's own
@@ -413,28 +456,29 @@ class BlaxelProvider(Provider):
         return self._to_sandbox(self._woken(await self._native(sandbox_id)))
 
     def _woken(self, native: dict[str, Any]) -> dict[str, Any]:
-        """The record of a sandbox this object resumed, without the standby that the resume ended:
-        Blaxel's `state` lags the resume by seconds. Only a STANDBY record that Blaxel dates
-        before the resume is read as running; a later standby (its `lastUsedAt` is later) and a
-        record with no date are left as they are. The resume is forgotten once a read no longer
-        needs it (the record is not that old standby any more) or after `_RESUMED_KEEP_S`."""
+        """The record of a sandbox this object sent a request to, without the standby that the
+        request ended: Blaxel's `state` lags the request by seconds. Only a STANDBY record that
+        Blaxel dates before the request is read as running; a later standby (its `lastUsedAt` is
+        later) and a record with no date are left as they are. The request is forgotten once a
+        read no longer needs it (the record is not that old standby any more) or after
+        `_SENT_KEEP_S`."""
         name = native["metadata"]["name"]
-        self._forget_old_resumes()
-        found = self._resumed.get(name)
+        self._forget_old_requests()
+        found = self._sent.get(name)
         if found is None:
             return native
-        resumed = found[0]
+        sent = found[0]
         if native.get("state") == "STANDBY":
             used = wire.last_used(native)
-            if used is not None and used < resumed:
+            if used is not None and used < sent:
                 return {**native, "state": "RUNNING"}
-        del self._resumed[name]
+        del self._sent[name]
         return native
 
-    def _forget_old_resumes(self) -> None:
+    def _forget_old_requests(self) -> None:
         now = asyncio.get_running_loop().time()
-        for name in [n for n, (_, at) in self._resumed.items() if now - at > _RESUMED_KEEP_S]:
-            del self._resumed[name]
+        for name in [n for n, (_, at) in self._sent.items() if now - at > _SENT_KEEP_S]:
+            del self._sent[name]
 
     async def list(
         self,
@@ -675,7 +719,9 @@ class BlaxelProvider(Provider):
     async def _runtime_post(self, sandbox_id: str, body: dict[str, Any]) -> httpx.Response:
         headers = await self._identity()
         url = await self._base(sandbox_id) + "/process"
-        return await self._send(self._runtime, "POST", url, headers=headers, json=body)
+        resp = await self._send(self._runtime, "POST", url, headers=headers, json=body)
+        self._note_request(sandbox_id, resp)
+        return resp
 
     async def _waited_post(
         self, sandbox_id: str, body: dict[str, Any], seconds: int
@@ -699,6 +745,7 @@ class BlaxelProvider(Provider):
             raise SpsError("timeout", "Blaxel did not answer", outcome="unknown") from None
         except httpx.HTTPError:
             raise SpsError("unavailable", "Blaxel is unreachable", outcome="unknown") from None
+        self._note_request(sandbox_id, resp)
         return wire.failure(resp, "the command") if resp.status_code == 504 else resp
 
     async def _follow(
@@ -758,6 +805,7 @@ class BlaxelProvider(Provider):
                     timeout=httpx.Timeout(None, connect=10.0),
                 )
             )
+            self._note_request(sandbox_id, resp)
             if resp.status_code >= 400:
                 await resp.aread()
                 raise wire.failure(resp, "the file")
@@ -867,6 +915,7 @@ class BlaxelProvider(Provider):
             content=body(),
             timeout=httpx.Timeout(None, connect=10.0),
         )
+        self._note_request(sandbox_id, resp)
         if resp.status_code >= 400:
             if "no space left" in resp.text:
                 raise SpsError("too_large", "The sandbox's disk is full", outcome="unknown")
@@ -970,23 +1019,56 @@ class BlaxelProvider(Provider):
     # -- pause, resume -----------------------------------------------------------------------
 
     async def pause(self, sandbox_id: str) -> Sandbox:
-        """Blaxel's standby, asked for: `POST /standby?force=true` on the sandbox's host (`force`
-        puts it in standby although a keep-alive process holds it awake; the hold is taken back at
-        the resume). Blaxel answers 202 before the standby: a 202 is not proof, so the record is
-        read until its `state` is STANDBY (`status` stays DEPLOYED), within `_STANDBY_WAIT_S`.
-        A STANDBY record that predates the request (the standby of before a resume the record
-        still shows) is not the answer: `lastUsedAt` is the time of the last request to the
-        host (a real standby carries the second of the request that caused it), so one dated
-        before the request's own `Date` belongs to an earlier standby. The host ignores a request in the first seconds
-        of a sandbox's life and within 5 s of the sandbox's previous request, and a request to a
-        sandbox already in standby wakes it first (live 2026-11-23: one that holds a keep-alive
-        process then stayed running). So if no standby is seen `_RESEND_AFTER_S` after the
-        request, it is sent once more, past the host's quiet window; a sandbox with no such
-        process still stands by on its own about 15 s after its last request, which live took
-        up to 22 s. Whatever fails after the 202 is `unknown`: the standby was accepted."""
+        """Blaxel's standby, asked for, only when the record can follow it. The record's `state`
+        is Blaxel's completion signal (`get` reads it), and a wake reaches it 1.4 to 5.4 s late: a
+        standby sent before that is overwritten by the late RUNNING, and the record then says
+        running for good although the guest is frozen (live 2026-11-24: 11 of 24 standbys sent
+        within seconds of a wake, 3 of 8 sent to a sandbox that was already asleep, 0 of 30 sent
+        once the record showed it running). Blaxel's host also wakes a sandbox on any request, so
+        a standby to one that is asleep wakes it. So the record is read first:
+        - STANDBY, and nothing this object sent to the host is newer than its `lastUsedAt`: the
+          sandbox is asleep; it is returned as paused and nothing is sent.
+        - STANDBY, but this object sent a request after `lastUsedAt` (a resume, an exec, a file
+          call): the wake has not reached the record, which is read until it shows it.
+        - Running: `POST /standby?force=true` on the sandbox's host (`force` puts it in standby
+          although a keep-alive process holds it awake; the hold is taken back at the resume),
+          once the sandbox is `_YOUNG_S` old, because the host ignores a standby before that.
+        Blaxel answers 202 before the standby: a 202 is not proof, so the record is read until its
+        `state` is STANDBY (`status` stays DEPLOYED), within `_STANDBY_WAIT_S`. A STANDBY record
+        that predates the request is not the answer: `lastUsedAt` is the time of the last request
+        to the host (a real standby carries the second of the request that caused it), so one
+        dated before the request's own `Date` belongs to an earlier standby. The host also
+        ignores a request within 5 s of the sandbox's previous one and while another operation
+        runs, so if no standby is seen `_RESEND_AFTER_S` after the request, it is sent once more.
+        Whatever fails after the 202 is `unknown`: the standby was accepted; before it, nothing
+        was sent."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _WAKE_WAIT_S
+        native, read_at = await self._read(sandbox_id)
+        delay = _STANDBY_POLL_FIRST_S
+        while True:
+            if native["status"] in wire.ENDED:
+                raise SpsError("not_found", "The sandbox has ended")
+            if sandbox_id not in self._urls:
+                self._runtime_url(native)  # the read supplies the address `_base` would look up
+            if native.get("state") != "STANDBY":
+                break
+            sent = self._sent.get(sandbox_id)
+            used = wire.last_used(native)
+            if sent is None or used is None or used >= sent[0]:
+                self._sent.pop(sandbox_id, None)
+                return self._to_sandbox(native)  # asleep: a request would wake it
+            if loop.time() + delay > deadline:
+                raise SpsError("timeout", "Blaxel's record did not show the sandbox awake")
+            await waiting.pause(delay)  # the wake has not reached the record
+            delay = min(delay * 2, _STANDBY_POLL_CAP_S)
+            native, read_at = await self._read(sandbox_id)
+        created = wire.stamp(native["metadata"]["createdAt"])
+        young = _YOUNG_S - (read_at - created).total_seconds() if read_at is not None else 0
+        if young > 0:  # the host ignores a standby in a sandbox's first seconds
+            await waiting.pause(young)
         resp = await self._standby(sandbox_id)
         asked = wire.http_date(resp.headers.get("date"))
-        loop = asyncio.get_running_loop()
         started = loop.time()
         deadline, delay, resent = started + _STANDBY_WAIT_S, _STANDBY_POLL_FIRST_S, False
         while True:
@@ -1005,9 +1087,9 @@ class BlaxelProvider(Provider):
                 # `lastUsedAt` :56; :22 and :22), so `>` would refuse genuine standbys and end
                 # every such pause in the 60 s timeout. What `>=` can wrongly accept is a first
                 # standby inside the resend's own second while the record read RUNNING at the
-                # resend: rare, and the resend comes at least 8 s after the first request.
+                # resend: rare, and the resend comes at least 10 s after the first request.
                 if asked is None or used is None or used >= asked:
-                    self._resumed.pop(sandbox_id, None)
+                    self._sent.pop(sandbox_id, None)
                     return self._to_sandbox(native)
             now = loop.time()
             if now + delay > deadline:
@@ -1064,11 +1146,7 @@ class BlaxelProvider(Provider):
         (0.1 s live), and the next command runs 0.1 s later. The record is `get`'s, which does not
         wait for the control plane's own `state` to catch up (see `_woken`). The guest was frozen,
         not restarted: its processes carry on, a keep-alive hold is taken back by Blaxel."""
-        resp = await self._host_call(sandbox_id, "/resume", "the resume", wakes=True)
-        resumed = wire.http_date(resp.headers.get("date"))
-        self._forget_old_resumes()
-        if resumed is not None:
-            self._resumed[sandbox_id] = (resumed, asyncio.get_running_loop().time())
+        await self._host_call(sandbox_id, "/resume", "the resume", wakes=True)
 
     # -- lifetime, previews, terminals, directories ---------------------------------------
 
@@ -1370,9 +1448,7 @@ class BlaxelProvider(Provider):
         )
         if resp.status_code >= 400:
             raise SpsError(
-                "provider_error",
-                f"Blaxel's upload host answered HTTP {resp.status_code}",
-                outcome="unknown",
+                "provider_error", f"Blaxel's upload host answered HTTP {resp.status_code}"
             )
 
     # -- previews -------------------------------------------------------------------

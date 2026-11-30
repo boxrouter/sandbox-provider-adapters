@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.13 — 2026-11-30
+
+- An account's `discovery()` reads the subscription tier (`spec.subscription.tier` of `GET /accounts`)
+  and states `max_lifetime_seconds` and `paused_retention_seconds` only for `tier_2` and above; an
+  account below that, one that reaches no single account and any failed read state neither fact. The
+  manifest lists `tier_2_or_higher` under `discovery_confirms`, so a host takes the unlimited lifetime
+  and paused retention from the discovery of a tier 2 account.
+- The build upload accepts the provider's us-west-2 bucket, `controlplane-prod-build-sources-us-west-2-466b17.s3.us-west-2.amazonaws.com`, as an exact host beside the us-east-2 one. The provider moved the bucket between 2026-11-21 and 2026-11-24, and it names the same bucket for every region and every build-region label (nine build records, live, 2026-11-24), so no setting of ours chooses it. Every host is exact: a suffix would admit any S3 bucket in the region, and the upload carries the customer's whole build context. When the upload host is not declared, or answers HTTP 400 or more, `image_prepare` deletes the build record it made and raises a definite `provider_error` (outcome `failed`). Before, it left the record in `DEPLOYING` with outcome `unknown`, and a retry with the same key read `preparing` for 30 minutes. A transport error on the upload still keeps the record and stays `unknown`, because the bytes may have landed.
+- `pause` no longer sends a standby that the control plane's record cannot follow. The record's `state` lags a wake by 1.4 to 5.4 s, and a standby that arrives before it lands is overwritten by the late RUNNING, so the guest is frozen while the record says running for good (live, 2026-11-24, no exception in 62 trials: 11 of 24 standbys sent within seconds of a wake stuck, 3 of 8 sent to a sandbox that was already asleep, 0 of 30 sent once the record showed it running). `pause` now reads the record first. STANDBY with no request of this object newer than `lastUsedAt` is returned as paused and nothing is sent. STANDBY with a newer request waits until the record shows RUNNING, then sends the standby. A sandbox younger than 10 s is waited for, not refused (the host ignores a standby in its first 10 s). The resend comes 10 s after the request (it was 8 s), because a resend to a guest that is already frozen is the asleep case. `_resumed` is replaced by a map of the control plane's `Date` for every request that reached a sandbox's host (resume, exec, process start, file read and write, standby), so `get` also reads running for the seconds after an exec or file call woke a sandbox. Wire budget: `pause` is 2 exchanges (the read and the request) with no lookup, plus `pause[asleep]` (1), `pause[after wake]` (2) and `pause[resend]` (3); the wait for the record to show a wake is bounded at 50 s (a wake takes 1.4 to 5.4 s), so the declared `max_s` for `pause` stays 360 s. `pause_resume` stays unclaimed until a live run through Cloud passes.
+- secrets on create are removed. The class no longer claims `hidden_secrets`, `create` no longer takes `secrets`, and the proxy routes it built from them (`spec.network`) are gone. A request that names the section is refused by the specification's own check.
+- A private preview link's id is `<preview>.<token>`, not `<preview>/<token>`: the spec's preview id pattern refuses
+  `/`, so the package's HTTP server answered `provider_error` to a private `preview.link`. `preview.revoke` still takes
+  the `/` id of a link made before this.
+
 ## 0.3.12 — 2026-11-30
 
 - The wait-bound tests' description is self-contained.

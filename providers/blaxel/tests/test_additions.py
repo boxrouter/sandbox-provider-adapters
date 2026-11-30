@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: BoxRouter, Inc.
 # SPDX-License-Identifier: PolyForm-Shield-1.0.0
 """Offline tests of the 1.0 additions: run as a user, exact bytes, images, previews, labels,
-secrets, provider times and account cost, against a stand-in for Blaxel that really runs commands."""
+provider times and account cost, against a stand-in for Blaxel that really runs commands."""
 
 from __future__ import annotations
 
@@ -27,9 +27,8 @@ from sandbox_provider_spec.v1 import (
     OciSource,
     PrivateOciSource,
     RunRequest,
-    Secret,
-    SecretHeader,
     SpsError,
+    to_json,
 )
 from sandbox_provider_spec.v1.timing import in_lookup
 from sandbox_provider_spec.v1.types import ImageConfig, RegistryCredentials
@@ -38,6 +37,9 @@ from sps_provider_blaxel import BlaxelProvider, dockerfile, images
 
 DATE = "Sat, 21 Nov 2026 03:00:00 GMT"
 UPLOAD = "https://controlplane-prod-build-sources-us-east-2-fec15f.s3.us-east-2.amazonaws.com/u"
+UPLOAD_WEST = (
+    "https://controlplane-prod-build-sources-us-west-2-466b17.s3.us-west-2.amazonaws.com/u"
+)
 BUILD_LOG = (
     "the image build failed\n#6 [stage-0 1/6] FROM docker.io/library/alpine:3.20\n#6 DONE 0.2s\n"
     "#8 [stage-0 2/6] RUN echo step-a\n#8 DONE 0.1s\n"
@@ -58,6 +60,8 @@ class Fake:
         self.marked: list[bool] = []  # per request, in order: was it inside `lookup()`
         self.metrics: list[dict[str, Any]] = []
         self.build_log: str | None = None  # set: a build fails with this log
+        self.upload_url = UPLOAD  # the upload address that a build record answers with
+        self.upload_status = 200  # what the upload host answers
 
     def provider(self) -> BlaxelProvider:
         return BlaxelProvider({"api_key": "key-1"}, transport=httpx.MockTransport(self.handle))
@@ -75,7 +79,7 @@ class Fake:
         if host.endswith(".amazonaws.com"):
             assert "x-blaxel-authorization" not in request.headers
             self.uploads.append(request.content)
-            return httpx.Response(200)
+            return httpx.Response(self.upload_status)
         return self.runtime(request)
 
     def _add(self, body: dict[str, Any], upload: bool) -> dict[str, Any]:
@@ -137,7 +141,7 @@ class Fake:
                 return self._json({"code": "SANDBOX_ALREADY_EXISTS"}, 409)
             record = self._add(body, upload)
             return (
-                self._json(record, **{"x-blaxel-upload-url": UPLOAD})
+                self._json(record, **{"x-blaxel-upload-url": self.upload_url})
                 if upload
                 else self._json(record)
             )
@@ -160,7 +164,7 @@ class Fake:
             body = json.loads(request.content)
             if record is None:
                 return self._json({"code": 404}, 404)
-            return self._json(record, **{"x-blaxel-upload-url": UPLOAD})
+            return self._json(record, **{"x-blaxel-upload-url": self.upload_url})
         if record is None:
             return self._json({"code": 404}, 404)
         if method == "PUT":
@@ -316,7 +320,7 @@ def test_the_working_directory_applies_inside_the_wrapper(fake: Fake) -> None:
     assert base64.b64decode(result.stdout_base64 or "") == b"/usr\n"
 
 
-# -- labels, times, secrets, cost --------------------------------------------------------
+# -- labels, times, cost --------------------------------------------------------
 
 
 def test_labels_update_sets_and_removes_and_keeps_the_rest(fake: Fake) -> None:
@@ -339,46 +343,6 @@ def test_get_returns_the_providers_own_times(fake: Fake) -> None:
     assert ("ready", "2026-11-21T02:00:05+00:00") in times
     assert ("deadline", "2026-11-21T02:05:00.123456+00:00") in times
     assert ("ready", "2026-11-21T02:10:00+00:00") in times  # lastUsedAt
-
-
-def test_secrets_become_proxy_routes_and_never_leave_in_a_message(fake: Fake) -> None:
-    box = fake.provider()
-    secret = Secret(
-        "ph", "s3cret-value", ["api.example.com"], [SecretHeader("Authorization", "Bearer ")]
-    )
-    sandbox = run(
-        box.create(
-            CreateRequest(secrets=[secret], requirements={"hidden_secrets": {}}),
-            idempotency_key="k1",
-        )
-    )
-    network = fake.sandboxes[sandbox.id]["spec"]["network"]
-    assert network["firewall"] == {"rulesets": ["proxy"]}
-    route = network["proxy"]["routing"][0]
-    assert route["destinations"] == ["api.example.com"]
-    assert route["headers"] == {"Authorization": "Bearer {{SECRET:sps-secret-0}}"}
-    assert route["secrets"] == {"sps-secret-0": "s3cret-value"}
-    assert "s3cret-value" not in repr(sandbox)
-    with pytest.raises(SpsError) as error:
-        run(box.create(CreateRequest(secrets=[secret]), idempotency_key="k2"))
-    assert error.value.code == "invalid_request" and "s3cret" not in str(error.value)
-    wild = Secret("ph", "s3cret-value", ["*.example.com"], [SecretHeader("X")])
-    with pytest.raises(SpsError) as error:
-        run(
-            box.create(
-                CreateRequest(secrets=[wild], requirements={"hidden_secrets": {}}),
-                idempotency_key="k3",
-            )
-        )
-    assert error.value.code == "unsupported" and "s3cret" not in str(error.value)
-    with pytest.raises(SpsError) as error:
-        run(
-            box.create(
-                CreateRequest(requirements={"hidden_secrets": {"scrubs_responses": True}}),
-                idempotency_key="k4",
-            )
-        )
-    assert error.value.code == "unsupported"
 
 
 def _rows(*costs: tuple[str, str], name: str = SANDBOX) -> list[dict[str, Any]]:
@@ -494,7 +458,7 @@ def test_public_and_private_previews_and_their_revocation(fake: Fake) -> None:
     assert private.credential == "link" and private.url.endswith("?bl_preview_token=tok-secret")
     assert private.headers == {"X-Blaxel-Preview-Token": "tok-secret"}
     assert (
-        private.expires_at is not None and private.id and private.id.startswith("sps-3000-private/")
+        private.expires_at is not None and private.id and private.id.startswith("sps-3000-private.")
     )
     assert run(box.preview_link(SANDBOX, 3000)).url == public.url  # one preview per port and mode
     run(box.preview_revoke(SANDBOX, private.id))
@@ -509,6 +473,20 @@ def test_public_and_private_previews_and_their_revocation(fake: Fake) -> None:
     with pytest.raises(SpsError) as error:
         run(box.preview_revoke(SANDBOX, "not-ours"))
     assert error.value.code == "not_found"
+
+
+def test_a_private_link_id_passes_the_servers_check_and_the_older_one_still_revokes(
+    fake: Fake,
+) -> None:
+    """`serve` writes every reply with `to_json`, which refuses a `/` in an id. A link made before
+    this is revoked by the `<preview>/<token>` id its caller holds."""
+    box = fake.provider()
+    for old in (False, True):
+        link = run(box.preview_link(SANDBOX, 3000, access="private", lifetime_seconds=120))
+        to_json(link)
+        assert link.id and fake.previews["sps-3000-private"]["tokens"]
+        run(box.preview_revoke(SANDBOX, link.id.replace(".", "/") if old else link.id))
+        assert not fake.previews["sps-3000-private"]["tokens"]
 
 
 # -- images ------------------------------------------------------------------------------
@@ -723,6 +701,80 @@ def test_the_build_is_uploaded_only_to_the_host_the_manifest_names(fake: Fake) -
             "http://" + UPLOAD.removeprefix("https://"), BlaxelProvider.api_domains
         )
     assert images.upload_target(UPLOAD, BlaxelProvider.api_domains) == UPLOAD
+    # Both hosts that Blaxel has named are exact entries, and no pattern admits another bucket.
+    assert images.upload_target(UPLOAD_WEST, BlaxelProvider.api_domains) == UPLOAD_WEST
+    for other in (
+        "https://controlplane-prod-build-sources-us-west-2-other.s3.us-west-2.amazonaws.com/u",
+        "https://controlplane-prod-build-sources-us-west-2-466b17.s3.us-east-2.amazonaws.com/u",
+        "https://s3.us-west-2.amazonaws.com/controlplane-prod-build-sources-us-west-2-466b17/u",
+        "http://" + UPLOAD_WEST.removeprefix("https://"),
+    ):
+        with pytest.raises(SpsError):
+            images.upload_target(other, BlaxelProvider.api_domains)
+
+
+def _refused_upload(fake: Fake) -> tuple[Any, str]:
+    """Prepare an image whose upload fails; the error and the build record's name."""
+    with pytest.raises(SpsError) as error:
+        run(
+            fake.provider().image_prepare(
+                ImageRequest(DockerfileSource("FROM alpine\n")), idempotency_key="up1"
+            )
+        )
+    name = list(fake.sandboxes)[-1]
+    return error.value, name
+
+
+def _assert_nothing_is_left_to_build(fake: Fake, error: Any, name: str) -> None:
+    assert error.code == "provider_error" and error.outcome == "failed"
+    assert fake.sandboxes[name]["status"] == "DELETING"
+    assert [r.method for r in fake.requests if r.url.path.endswith(f"/sandboxes/{name}")][-1] == (
+        "DELETE"
+    )
+    with pytest.raises(SpsError) as again:  # the same key no longer reads "preparing"
+        run(
+            fake.provider().image_prepare(
+                ImageRequest(DockerfileSource("FROM alpine\n")), idempotency_key="up1"
+            )
+        )
+    assert again.value.code == "conflict"
+
+
+def test_an_upload_host_that_the_manifest_does_not_name_deletes_the_build_record(
+    fake: Fake,
+) -> None:
+    fake.upload_url = "https://evil.example.com/u"
+    error, name = _refused_upload(fake)
+    assert "does not declare" in str(error)
+    assert not fake.uploads and not [r for r in fake.requests if r.url.host == "evil.example.com"]
+    _assert_nothing_is_left_to_build(fake, error, name)
+
+
+def test_an_upload_host_that_answers_an_error_deletes_the_build_record(fake: Fake) -> None:
+    fake.upload_status = 403
+    error, name = _refused_upload(fake)
+    assert "HTTP 403" in str(error) and len(fake.uploads) == 1
+    _assert_nothing_is_left_to_build(fake, error, name)
+
+
+def test_a_transport_error_on_the_upload_keeps_the_build_record(fake: Fake) -> None:
+    handle = fake.handle
+
+    def drop(request: httpx.Request) -> httpx.Response:
+        if request.url.host.endswith(".amazonaws.com"):
+            raise httpx.ConnectError("reset")
+        return handle(request)
+
+    box = BlaxelProvider({"api_key": "key-1"}, transport=httpx.MockTransport(drop))
+    with pytest.raises(SpsError) as error:
+        run(
+            box.image_prepare(
+                ImageRequest(DockerfileSource("FROM alpine\n")), idempotency_key="up2"
+            )
+        )
+    assert error.value.outcome == "unknown"
+    name = list(fake.sandboxes)[-1]
+    assert fake.sandboxes[name]["status"] != "DELETING"
 
 
 # -- the Dockerfile ---------------------------------------------------------------------

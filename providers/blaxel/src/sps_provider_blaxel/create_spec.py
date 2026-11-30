@@ -11,7 +11,6 @@ from typing import Any
 
 from sandbox_provider_spec.v1 import CreateRequest, Size, SpsError
 
-from sps_provider_blaxel import secrets
 from sps_provider_blaxel.facts import (
     BASE_IMAGE,
     CLASS,
@@ -90,33 +89,6 @@ def _check_previews(wanted: Mapping[str, object]) -> None:
     )
 
 
-# What Blaxel's proxy does (declaration `hidden_secrets`): it sets a header for each destination
-# host, on every HTTPS connection of the sandbox, and does not scrub responses or reach clients that
-# ignore proxy settings. A knob that asks for more is refused.
-_SECRET_KNOBS: dict[str, object] = {
-    "injection": "sets_header",
-    "intercepts": "all_https",
-    "scrubs_responses": False,
-    "transparent": False,
-    "header_templates": False,
-}
-
-
-def _check_hidden_secrets(wanted: Mapping[str, object]) -> None:
-    for knob, value in wanted.items():
-        if knob in ("inject_into", "headers"):
-            continue  # settings: the secrets themselves name the hosts and headers
-        have = _SECRET_KNOBS.get(knob)
-        accepted = (
-            _offers(value, "injected_hosts") or _offers(value, "all_https")
-            if knob == "intercepts"
-            else have is not None
-            and (_offers(value, have) if isinstance(have, str) else value is have)
-        )
-        if not accepted:  # `rotates` is unknown, so no request for it can be met
-            raise _refuse(f"Blaxel cannot meet hidden_secrets.{knob}")
-
-
 def _check_custom_images(wanted: Mapping[str, object]) -> None:
     """A request's knobs must all be met by one variant of the `custom_images` claim."""
 
@@ -139,8 +111,6 @@ def _check_requirements(requirements: Mapping[str, object], image: object) -> st
             raise SpsError("invalid_request", f"The requirement {gate!r} is a mapping of knobs")
         if gate == "idle_shutdown":
             _check_idle_shutdown(wanted)
-        elif gate == "hidden_secrets":
-            _check_hidden_secrets(wanted)
         elif gate == "custom_images":
             _check_custom_images(wanted)
             if not (isinstance(image, Mapping) and "provider_artifact" in image):
@@ -239,10 +209,6 @@ def plan_create(
     artifact = _artifact(request.image)
     if artifact is not None and resolved is not None:
         artifact = resolved  # a prepared image's id, resolved by the caller to its reference
-    if request.secrets and "hidden_secrets" not in request.requirements:
-        raise SpsError(
-            "invalid_request", "secrets need the hidden_secrets requirement", field="secrets"
-        )
     size, region = _check_resources(request.resources)
     lifetime = request.lifetime_seconds
     runtime: dict[str, Any] = {"image": artifact or BASE_IMAGE, "memory": size.memory_mib}
@@ -257,8 +223,6 @@ def plan_create(
     spec: dict[str, Any] = {"runtime": runtime}
     if region is not None:
         spec["region"] = region
-    if request.secrets:
-        spec["network"] = secrets.network(request.secrets)
     metadata: dict[str, Any] = {
         "name": sandbox_name(idempotency_key),
         "displayName": fingerprint(request),

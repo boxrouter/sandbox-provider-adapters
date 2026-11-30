@@ -8,9 +8,14 @@ credential_fields:
     secret: true
     description: "API key from the Blaxel console"
     public_prefix: "bl_"
-# The third host is where Blaxel's build upload (`?upload=true`) sends a presigned PUT; this version
-# never calls it, and the image-build version will.
+# The last two hosts are where Blaxel's build upload (`?upload=true`) sends a presigned PUT. Blaxel
+# named the us-east-2 bucket until at least 2026-11-21 and the us-west-2 bucket from 2026-11-24, the
+# same for every region and build-region label. Each is an exact host, never a pattern: any S3 bucket
+# name can be registered by anyone, and the upload carries the customer's whole build context.
 api_domains:
   - api.blaxel.ai
   - .bl.run
   - controlplane-prod-build-sources-us-east-2-fec15f.s3.us-east-2.amazonaws.com
+  - controlplane-prod-build-sources-us-west-2-466b17.s3.us-west-2.amazonaws.com
+# `discovery()` reads the subscription tier from `GET /accounts` and narrows an account below tier 2.
+discovery_confirms: [tier_2_or_higher]
