@@ -98,7 +98,11 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           path: pr
           persist-credentials: false
+          # A maintainer labels only reviewed code, at the head the label was added to.
+          allow-unsafe-pr-checkout: true
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: false # live.yml runs a pull request's code in main's cache scope
       - name: Fetch the proxy and spec-wheel scripts from main
         env:
           GH_TOKEN: ${{ github.token }}
