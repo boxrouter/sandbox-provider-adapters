@@ -400,14 +400,14 @@ wheels = [
 
 [[package]]
 name = "sandbox-provider-spec"
-version = "0.5.86"
-source = { path = "vendor/sandbox_provider_spec-0.5.86-py3-none-any.whl" }
+version = "0.7.12"
+source = { path = "vendor/sandbox_provider_spec-0.7.12-py3-none-any.whl" }
 dependencies = [
     { name = "jsonschema" },
     { name = "pyyaml" },
 ]
 wheels = [
-    { filename = "sandbox_provider_spec-0.5.86-py3-none-any.whl", hash = "sha256:78ddabaadb5a6745e213876831159ae359f8fd1db633233f170bbab8004b1f67" },
+    { filename = "sandbox_provider_spec-0.7.12-py3-none-any.whl", hash = "sha256:feae26565bd72cc70a7fe098f0fb5197eaedeb008b4253acffa5e24f232f8bbb" },
 ]
 
 [package.optional-dependencies]
@@ -427,7 +427,7 @@ requires-dist = [
     { name = "e2b-desktop", marker = "extra == 'e2b'", specifier = "==2.7.2" },
     { name = "httpx", marker = "extra == 'http'", specifier = "==0.28.1" },
     { name = "jsonschema", specifier = ">=4.23,<5" },
-    { name = "modal", marker = "extra == 'modal'", specifier = "==1.6.1" },
+    { name = "modal", marker = "extra == 'modal'", specifier = "==1.6.4" },
     { name = "playwright", marker = "extra == 'browser'", specifier = "==1.63.0" },
     { name = "pyyaml", specifier = ">=6.0.1,<7" },
     { name = "uvicorn", marker = "extra == 'http'", specifier = "==0.52.4" },
@@ -438,7 +438,7 @@ provides-extras = ["blaxel", "browser", "daytona", "docker", "e2b", "http", "mod
 
 [[package]]
 name = "sps-provider-runcloud"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -456,12 +456,12 @@ tools = [
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = "==0.28.1" },
-    { name = "sandbox-provider-spec", path = "vendor/sandbox_provider_spec-0.5.86-py3-none-any.whl" },
+    { name = "sandbox-provider-spec", path = "vendor/sandbox_provider_spec-0.7.12-py3-none-any.whl" },
 ]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = "==9.1.1" }]
-tools = [{ name = "sandbox-provider-spec", extras = ["http"], path = "vendor/sandbox_provider_spec-0.5.86-py3-none-any.whl" }]
+tools = [{ name = "sandbox-provider-spec", extras = ["http"], path = "vendor/sandbox_provider_spec-0.7.12-py3-none-any.whl" }]
 
 [[package]]
 name = "typing-extensions"

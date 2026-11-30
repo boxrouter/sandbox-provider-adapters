@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0
+
+- Prepared images (`image.prepare`, `image.get`, `image.list`, `image.delete`) from a public OCI image at a digest, over run.cloud image registrations. The adapter still states Provider API 1.1, the newest minor of SPS 0.7.12, which it vendors. A sandbox from one runs commands with the image's environment, working directory and user (with its supplementary groups, `HOME` from `/etc/passwd` when none is named, and output pipes that the user can open again, as under a container runtime).
+- `run` and the process operations use the run.cloud guest agent's supervisor, so they work on any image; a sandbox with an older guest agent uses `python3`, and with neither, `run` execs the argv directly and refuses a timeout over 90 seconds.
+- A sandbox from the ready-made image gets that image's default locale, `LANG=C.UTF-8`, unless the caller sets `LANG`: run.cloud's exec does not read `/etc/default/locale`.
+- The adapter's own tags start with `~sps.`, which no label can, so every label is accepted.
+- `create` from a failed image is `conflict`, and a retry of a create after its image is deleted answers with the first sandbox. `image.delete` of an id the adapter did not make is `not_found`; a repeat of its own delete succeeds. An image state run.cloud adds later is `preparing`.
+- `create` accepts every resource ask that discovery states: `long_running`, `outbound_traffic` within what the class offers, and `root` as a list. It also accepts `requirements.custom_images` that the class's variant meets.
+- Only the states run.cloud ends a sandbox in (`destroying`, `destroyed`, `failed`, `deleted`) are `destroyed`; any other state, including `building_image`, is a sandbox that has not ended.
+
 ## 0.1.0
 
 - First version: states Provider API 1.1, with the ten required operations and `cost` (`reported`: the billed record from `GET /run-cloud/sandboxes/{id}/cost`) over the run.cloud sandbox API.

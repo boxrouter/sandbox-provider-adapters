@@ -45,6 +45,20 @@ FS_WINDOW = 16  # file chunks in flight at once
 IO_CHUNK = 1024 * 1024  # most output bytes per stream one supervisor call returns
 COST_FINAL_WITHIN_S = 600
 COST_SETTLE_S = 120  # the usage ledger trails the fleet by one reconcile tick
+ROOT_WAYS = ("by_default",)  # every command runs as root
+OUTBOUND = ("http", "any_tcp", "udp")
+IMAGE_OPERATIONS = ("image.prepare", "image.get", "image.list", "image.delete")
+# Prepared images come from a public OCI image at a digest. run.cloud converts the image into a
+# microVM root filesystem; the image's entrypoint never runs, and the caller's environment and
+# working directory and user are the defaults of every command in a sandbox made from it.
+CUSTOM_IMAGES = {
+    "source": "oci",
+    "prepared": True,
+    "runs_entrypoint": False,
+    "image_config": ["env", "workdir", "user"],
+    "image_defaults": True,
+}
+IMAGE_CONTEXT_BYTES = 512 * 1024 * 1024  # the floor the spec sets; no build context is read
 CPU_PRICE = Decimal("0.00000246")
 MEMORY_PRICE = Decimal("0.00000083175")
 LIMITS = Limits(
@@ -56,6 +70,7 @@ LIMITS = Limits(
     process_retention_seconds=3600,
     list_limit=LIST_LIMIT,
     cost_final_within_seconds=COST_FINAL_WITHIN_S,
+    image_context_bytes=IMAGE_CONTEXT_BYTES,
 )
 
 
@@ -75,20 +90,21 @@ def build_discovery(provider_id: str, provider_name: str) -> Discovery:
             "long_running": True,
             "default_cwd": "/",
             "default_user": "root",
-            "root": ["by_default"],
-            "outbound_traffic": ["http", "any_tcp", "udp"],
+            "root": list(ROOT_WAYS),
+            "outbound_traffic": list(OUTBOUND),
         },
         lifetime_timer={
             "enforced_by": "provider",
             "at_end": ["destroyed"],
             "counts_paused_time": False,
         },
+        operations=IMAGE_OPERATIONS,
         images=(Image(IMAGE, True, "Ubuntu 24.04 with bash, python3, node and curl"),),
         prices=(
             Price("cpu", CPU_PRICE, "vcpu_second", "max_allocated_used"),
             Price("memory", MEMORY_PRICE, "gib_second", "allocated"),
         ),
-        gates={},
+        gates={"custom_images": [CUSTOM_IMAGES]},
     )
     return Discovery(
         spec_version="1.1",
