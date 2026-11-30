@@ -121,6 +121,10 @@ def _check_requirements(requirements: Mapping[str, object], image: object) -> st
             _check_knobs(gate, wanted, {"input": True, "cancel": True, "reattach": True})
         elif gate == "previews":
             _check_previews(wanted)
+        elif gate == "user_selection":
+            _check_knobs(
+                gate, wanted, {"commands": True, "files_write": True, "process_start": True}
+            )
         elif gate == "terminal":
             _check_knobs(gate, wanted, {})
         else:

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.15 — 2026-11-30
+
+- A create that names `user_selection`, which discovery claims, is no longer refused.
+
 ## 0.3.14 — 2026-11-30
 
 - A create whose `previews.access` is `any` is no longer refused.
