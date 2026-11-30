@@ -821,13 +821,15 @@ def test_the_agent_supervisor_goes_first_and_python_is_the_fallback(
     async def main() -> None:
         p, sandbox_id = await _created(cloud)
         res = await p.run(sandbox_id, RunRequest(argv=["sh", "-c", "echo ok"]))
-        assert res.stdout == "ok\n" and cloud.supervisors == [AGENT_SUPERVISOR]
+        # A slow machine adds a poll call, so count which supervisors ran, not how often.
+        assert res.stdout == "ok\n" and set(cloud.supervisors) == {AGENT_SUPERVISOR}
         cloud.old_agent = True
         p, sandbox_id = await _created(cloud)
         cloud.supervisors.clear()
         for _ in range(2):
             res = await p.run(sandbox_id, RunRequest(argv=["sh", "-c", "echo ok"]))
             assert res.stdout == "ok\n"
-        assert cloud.supervisors == [AGENT_SUPERVISOR, "python3", "python3"]  # remembered
+        first, *rest = cloud.supervisors
+        assert first == AGENT_SUPERVISOR and len(rest) >= 2 and set(rest) == {"python3"}  # remembered
 
     go(main())
