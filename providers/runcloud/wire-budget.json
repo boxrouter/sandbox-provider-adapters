@@ -1,0 +1,24 @@
+{
+  "warm": "account endpoint, credential and known sandboxes held by the provider object",
+  "operations": {
+    "cost": {"exchanges": 2},
+    "create": {"exchanges": 1, "poll": {"first_s": 0.25, "factor": 2, "cap_s": 1.0}, "max_s": 720},
+    "create[image]": {"exchanges": 2},
+    "create[replay]": {"exchanges": 2},
+    "destroy": {"exchanges": 1, "max_s": 120},
+    "files_list": {"exchanges": 2, "lookup": 1},
+    "files_read": {"exchanges": 1, "lookup": 1},
+    "files_write": {"exchanges": 2, "lookup": 1},
+    "get": {"exchanges": 1},
+    "image_delete": {"exchanges": 1},
+    "image_get": {"exchanges": 1},
+    "image_list": {"exchanges": 1},
+    "image_prepare": {"exchanges": 1},
+    "observe": {"exchanges": 1},
+    "preview_link": {"exchanges": 1},
+    "process_output": {"exchanges": 1, "lookup": 1},
+    "process_start": {"exchanges": 1, "lookup": 1},
+    "run": {"exchanges": 2, "lookup": 1},
+    "state": {"exchanges": 1}
+  }
+}
