@@ -438,7 +438,7 @@ provides-extras = ["blaxel", "browser", "daytona", "docker", "e2b", "http", "mod
 
 [[package]]
 name = "sps-provider-runcloud"
-version = "0.2.0"
+version = "0.2.2"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

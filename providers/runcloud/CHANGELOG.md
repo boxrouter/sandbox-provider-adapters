@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- `files.write` gives the written file to the user commands run as. run.cloud's file writes land root-owned, and a sandbox whose image names a non-root user could read the file but not write it.
+
 ## 0.2.1
 
 - `create` no longer reads `secrets`, the request field SPS removed when write-only secrets on create were replaced by saved secrets selected with `secret_refs`. The check could only refuse a request that a current spec package never builds, and it crashed every create against SPS 0.10.
