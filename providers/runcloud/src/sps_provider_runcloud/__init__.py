@@ -277,13 +277,15 @@ def _plan(request: CreateRequest, prepared: Mapping[str, Any] | None = None) -> 
         if lifetime > MAX_LIFETIME_S:
             raise SpsError("unsupported", f"lifetime is capped at {MAX_LIFETIME_S}s")
     image = IMAGE
-    env = dict(request.env)
+    # The ready-made image's default locale (/etc/default/locale), which run.cloud's exec does
+    # not read: without it, bash's printf "\u20ac" and other locale-aware tools write ASCII.
+    env = {"LANG": "C.UTF-8", **dict(request.env)}
     tags = dict(request.labels)
     if prepared is not None:
         meta = _image_meta(prepared) or {}
         image = str(prepared.get("ref") or prepared["name"])
         home = {"HOME": str(meta["home"])} if meta.get("home") else {}
-        env = {**dict(meta.get("env") or {}), **home, **env}  # the caller's own env wins
+        env = {**dict(meta.get("env") or {}), **home, **dict(request.env)}  # the caller's wins
         tags[TAG_IMAGE] = str(prepared["id"])
         if meta.get("workdir"):
             tags[TAG_WORKDIR] = str(meta["workdir"])

@@ -294,7 +294,7 @@ def test_create_maps_the_request(cloud: FakeRunCloud) -> None:
     go(main())
     sent = cloud.creates[0]
     assert sent["timeoutSeconds"] == 600 and sent["onTimeout"] == "destroy"
-    assert sent["idlePauseSeconds"] == 0 and sent["env"] == {"FOO": "bar"}
+    assert sent["idlePauseSeconds"] == 0 and sent["env"] == {"LANG": "C.UTF-8", "FOO": "bar"}
     assert sent["name"].startswith("sps-")
 
 
@@ -783,6 +783,19 @@ def test_run_without_python3_execs_directly(cloud: FakeRunCloud, tmp_path: Path)
             )
         assert error.value.code == "unsupported"
         assert len(cloud.supervisors) == runs and not (tmp_path / "ran").exists()
+
+    go(main())
+
+
+def test_the_ready_made_image_gets_its_utf8_locale(cloud: FakeRunCloud, tmp_path: Path) -> None:
+    async def main() -> None:
+        p, _ = await _created(cloud)
+        assert cloud.creates[-1]["env"] == {"LANG": "C.UTF-8"}
+        await _created(cloud, env={"LANG": "en_US.UTF-8"})
+        assert cloud.creates[-1]["env"] == {"LANG": "en_US.UTF-8"}  # the caller's wins
+        image = await p.image_prepare(_image(tmp_path), idempotency_key="locale")
+        await p.create(CreateRequest(image={"provider_artifact": image.id}), idempotency_key="lc")
+        assert "LANG" not in cloud.creates[-1]["env"]  # a prepared image keeps its own env
 
     go(main())
 
