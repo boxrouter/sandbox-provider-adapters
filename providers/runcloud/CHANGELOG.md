@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- `create` no longer reads `secrets`, the request field SPS removed when write-only secrets on create were replaced by saved secrets selected with `secret_refs`. The check could only refuse a request that a current spec package never builds, and it crashed every create against SPS 0.10.
+
 ## 0.2.0
 
 - Prepared images (`image.prepare`, `image.get`, `image.list`, `image.delete`) from a public OCI image at a digest, over run.cloud image registrations. The adapter still states Provider API 1.1, the newest minor of SPS 0.7.12, which it vendors. A sandbox from one runs commands with the image's environment, working directory and user (with its supplementary groups, `HOME` from `/etc/passwd` when none is named, and output pipes that the user can open again, as under a container runtime).

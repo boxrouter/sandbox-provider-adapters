@@ -264,8 +264,6 @@ def _plan(request: CreateRequest, prepared: Mapping[str, Any] | None = None) -> 
         raise SpsError("unsupported", f"run.cloud has no class {request.sandbox_class!r}")
     if request.snapshot is not None:
         raise SpsError("unsupported", "This adapter does not claim snapshots")
-    if request.secrets:
-        raise SpsError("unsupported", "This adapter does not claim hidden_secrets")
     _check_requirements(request.requirements)
     if request.at_end != "destroyed":
         raise SpsError("unsupported", "A run.cloud sandbox ends destroyed")
