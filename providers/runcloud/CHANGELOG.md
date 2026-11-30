@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.5
+
+- Correction to 0.2.4's stated reason: there is no ~100 s request edge cut — production has no
+  CloudFront edge, ALB idle timeout is 3600 s and requests demonstrably ran 189-211 s to their
+  bounds. The create's start poll now ends at 240 s on its own merits: inside the ~300 s creation
+  window, so a start that will not finish fails with `timeout` and deletes the sandbox before the
+  armed deadline cancels the call and leaves it unsettled. Declared `create` `max_s` 720 s in
+  `wire-budget.json` (prepare read + create + poll to the bound + trailing read + cleanup).
+- Each run.cloud call now has a total deadline (`asyncio.timeout`); httpx's read timeout bounds
+  each socket read, so a dribbling response could stretch one exchange past every bound before
+  (observed: a `files.read` exchange at 211 s).
+
 ## 0.2.4
 
 - A sandbox start that is not running in 80 s fails the create with `timeout` and deletes the

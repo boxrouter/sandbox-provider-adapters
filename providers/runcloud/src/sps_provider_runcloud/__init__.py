@@ -105,10 +105,11 @@ BASE = "/run-cloud/sandboxes"
 IMAGES = "/run-cloud/images"
 NANODOLLARS_PER_USD = Decimal(1_000_000_000)
 NAME_PREFIX = "sps-"
-START_TIMEOUT_S = 80  # start polling ends before the edge cut (~100 s); the create fails and cleans up instead of holding a dead request
+START_TIMEOUT_S = 240  # a start that will not finish ends the create with `timeout` and cleanup inside the ~300 s creation window
 ENDED = {"destroying", "destroyed", "failed", "deleted"}
 STARTING = {"pending", "starting", "building_image"}
-DIRECT_RUN_S = 90  # a direct exec holds one request open; the edge closes requests near 100 s
+DIRECT_RUN_S = 90  # a direct exec answers its caller without holding the request open; run.cloud's own API answers in well under a second
+TOTAL_CALL_S = 120.0  # one run.cloud exchange's whole send+response bound; httpx's own read timeout is per socket read
 TAG_PREFIX = "~sps."  # tags the adapter keeps for itself; a label key has no `~`
 TAG_WORKDIR = TAG_PREFIX + "workdir"
 TAG_USER = TAG_PREFIX + "user"
@@ -394,11 +395,18 @@ class RuncloudProvider(Provider):
         return SpsError("provider_error", message, outcome="unknown")
 
     async def _req(
-        self, method: str, path: str, *, ok: tuple[int, ...] = (), **kwargs: Any
+        self,
+        method: str,
+        path: str,
+        *,
+        ok: tuple[int, ...] = (),
+        deadline_s: float | None = None,
+        **kwargs: Any,
     ) -> httpx.Response:
         try:
-            resp = await self._http.request(method, path, **kwargs)
-        except httpx.TimeoutException:
+            async with asyncio.timeout(deadline_s or TOTAL_CALL_S):
+                resp = await self._http.request(method, path, **kwargs)
+        except (httpx.TimeoutException, TimeoutError):
             raise SpsError("timeout", "run.cloud did not answer", outcome="unknown") from None
         except httpx.HTTPError:
             raise SpsError("unavailable", "run.cloud is unreachable", outcome="unknown") from None
@@ -490,6 +498,7 @@ class RuncloudProvider(Provider):
                 self._path(sandbox_id, "/exec"),
                 json=body,
                 timeout=httpx.Timeout(timeout_s + 30.0, connect=10.0),
+                deadline_s=timeout_s + 30.0,
             )
             if not _missing_program(res):
                 box.supervisor = name
