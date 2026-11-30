@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.4
+
+- A sandbox start that is not running in 80 s fails the create with `timeout` and deletes the
+  sandbox, instead of polling for up to 660 s past the ~100 s request edge cut, which left the
+  caller's operation unresolved. Measured native start time is about 5 s.
+
 ## 0.2.3
 
 - Vendored SPS wheel 0.7.12 -> 0.10.17: the adapter now develops and tests against the release
