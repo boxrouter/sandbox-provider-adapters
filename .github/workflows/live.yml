@@ -121,13 +121,17 @@ jobs:
           [ -n "$manifest" ] || { echo "providers/$PROVIDER has no sps-provider.yaml"; exit 1; }
           echo "MANIFEST=$manifest" >> "$GITHUB_ENV"
           uv run --no-project --with pyyaml==6.0.3 python - "$manifest" > "$RUNNER_TEMP/fields.txt" <<'PY'
-          import re, sys, yaml
+          import json, os, re, sys, yaml
           manifest = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+          defaults = {}
           for field in manifest.get("credential_fields") or []:
               name = field["name"]
               if not re.fullmatch(r"[a-z][a-z0-9_]{0,40}", name):
                   sys.exit(f"credential field name {name!r} is not lowercase letters, digits and underscores")
+              defaults[name] = str(field.get("default") or "")
               print(name, "optional" if field.get("required") is False else "required")
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "defaults.json"), "w", encoding="utf-8") as out:
+              json.dump(defaults, out)
           PY
           cat "$RUNNER_TEMP/fields.txt"
       - name: Install the provider and the tester
@@ -225,9 +229,12 @@ jobs:
           export FIELD_ENV_FILE="$RUNNER_TEMP/field-env.txt"
           token=$(env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
             uv run --no-sync --project "pr/providers/$PROVIDER" python - <<'PY'
-          import os
+          import json, os
           from sandbox_provider_spec.v1.tokens import encode
-          fields = {}
+          # The server wants every declared field in the token, so an optional field with no
+          # stored value carries the manifest's default, or nothing.
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "defaults.json"), encoding="utf-8") as out:
+              fields = json.load(out)
           for line in open(os.environ["FIELD_ENV_FILE"], encoding="utf-8"):
               field, var = line.split()
               fields[field] = os.environ[var]

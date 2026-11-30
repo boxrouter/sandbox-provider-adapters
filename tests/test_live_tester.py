@@ -9,6 +9,7 @@ wheel a published release.
 
 import hashlib
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -213,3 +214,69 @@ def test_a_field_with_no_readable_secret_stops_the_job_only_when_it_matters(
     script = steps("live")["Read BoxRouter's key for the provider"]["run"]
     done = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
     assert (done.returncode == 0) is passes, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(
+    ("manifest", "stored", "token"),
+    [
+        ([{"name": "api_key"}], {"api_key": "k"}, "k"),
+        (
+            [{"name": "api_key"}, {"name": "endpoint", "required": False, "default": "https://a"}],
+            {"api_key": "k"},
+            {"api_key": "k", "endpoint": "https://a"},
+        ),
+        (
+            [{"name": "api_key"}, {"name": "region", "required": False}],
+            {"api_key": "k", "region": "eu"},
+            {"api_key": "k", "region": "eu"},
+        ),
+        (
+            [{"name": "api_key"}, {"name": "region", "required": False}],
+            {"api_key": "k"},
+            {"api_key": "k", "region": ""},
+        ),
+    ],
+)
+def test_the_testers_token_carries_every_declared_field(
+    tmp_path: Path, manifest: list, stored: dict, token: object
+) -> None:
+    """The served adapter refuses a token that lacks a declared field, stored or not."""
+    (tmp_path / "manifest.yaml").write_text(yaml.safe_dump({"credential_fields": manifest}))
+    (tmp_path / "spec" / "sandbox_provider_spec" / "v1").mkdir(parents=True)
+    (tmp_path / "spec" / "sandbox_provider_spec" / "v1" / "tokens.py").write_text(
+        "import json\ndef encode(fields):\n    return json.dumps(fields)\n"
+    )
+    # `uv run ... python - args` is this interpreter; the tester records the token it was given.
+    uv = tmp_path / "uv"
+    uv.write_text(
+        f'#!/bin/sh\nwhile [ "$1" != python ]; do shift; done\nshift\nexec {sys.executable} "$@"\n'
+    )
+    tester = tmp_path / "tester" / "bin" / "python"
+    tester.parent.mkdir(parents=True)
+    tester.write_text('#!/bin/sh\nprintf %s "$SPS_TOKEN" > "$RUNNER_TEMP/token"\n')
+    uv.chmod(0o755)
+    tester.chmod(0o755)
+    (tmp_path / "field-env.txt").write_text(
+        "".join(f"{name} VALUE_{name}\n" for name in stored)
+    )
+    env = os.environ | {f"VALUE_{name}": value for name, value in stored.items()}
+    env |= {
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "PYTHONPATH": str(tmp_path / "spec"),
+        "PROVIDER": "example",
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_ENV": str(tmp_path / "env"),
+        "GITHUB_OUTPUT": str(tmp_path / "output"),
+        "SERVE_PORT": "0",
+    }
+    declare = steps("live")["Read the declared credential fields"]["run"]
+    declare = declare.replace(
+        'manifest=$(ls pr/providers/"$PROVIDER"/src/*/sps-provider.yaml '
+        'pr/providers/"$PROVIDER"/sps-provider.yaml 2>/dev/null | head -1)',
+        f"manifest={tmp_path / 'manifest.yaml'}",
+    )
+    for script in (declare, steps("live")["Run the tester against the served adapter"]["run"]):
+        done = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+        assert done.returncode == 0, done.stdout + done.stderr
+    sent = (tmp_path / "token").read_text()
+    assert (sent if isinstance(token, str) else json.loads(sent)) == token
