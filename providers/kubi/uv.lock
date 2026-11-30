@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 
 [[package]]
@@ -400,18 +400,19 @@ wheels = [
 
 [[package]]
 name = "sandbox-provider-spec"
-version = "0.5.205"
-source = { path = "vendor/sandbox_provider_spec-0.5.205-py3-none-any.whl" }
+version = "0.10.17"
+source = { path = "vendor/sandbox_provider_spec-0.10.17-py3-none-any.whl" }
 dependencies = [
     { name = "jsonschema" },
     { name = "pyyaml" },
 ]
 wheels = [
-    { filename = "sandbox_provider_spec-0.5.205-py3-none-any.whl", hash = "sha256:cb3c1de0d0d9f5bd544114753e7982513a664fef0556a836f8f2c8ff370660ff" },
+    { filename = "sandbox_provider_spec-0.10.17-py3-none-any.whl", hash = "sha256:5d3c0d57753cea8c9f770b8af109fc395a1a9334f2214b90448d3c71e5916942" },
 ]
 
 [package.optional-dependencies]
 http = [
+    { name = "httpcore" },
     { name = "httpx" },
     { name = "uvicorn" },
     { name = "websockets" },
@@ -425,7 +426,9 @@ requires-dist = [
     { name = "e2b", marker = "extra == 'e2b'", specifier = "==2.59.0" },
     { name = "e2b-code-interpreter", marker = "extra == 'e2b'", specifier = "==2.11.3" },
     { name = "e2b-desktop", marker = "extra == 'e2b'", specifier = "==2.7.2" },
+    { name = "httpcore", marker = "extra == 'http'", specifier = "==1.0.9" },
     { name = "httpx", marker = "extra == 'http'", specifier = "==0.28.1" },
+    { name = "httpx", marker = "extra == 'kubi'", specifier = "==0.28.1" },
     { name = "jsonschema", specifier = ">=4.23,<5" },
     { name = "modal", marker = "extra == 'modal'", specifier = "==1.6.4" },
     { name = "playwright", marker = "extra == 'browser'", specifier = "==1.63.0" },
@@ -434,11 +437,11 @@ requires-dist = [
     { name = "vercel-sandbox", marker = "extra == 'vercel'", specifier = "==0.9.0" },
     { name = "websockets", marker = "extra == 'http'", specifier = "==16.1.1" },
 ]
-provides-extras = ["blaxel", "browser", "daytona", "docker", "e2b", "http", "modal", "vercel"]
+provides-extras = ["blaxel", "browser", "daytona", "docker", "e2b", "http", "kubi", "modal", "vercel"]
 
 [[package]]
 name = "sps-provider-kubi"
-version = "0.1.0"
+version = "0.1.2"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -456,12 +459,12 @@ tools = [
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = "==0.28.1" },
-    { name = "sandbox-provider-spec", path = "vendor/sandbox_provider_spec-0.5.205-py3-none-any.whl" },
+    { name = "sandbox-provider-spec", path = "vendor/sandbox_provider_spec-0.10.17-py3-none-any.whl" },
 ]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = "==9.1.1" }]
-tools = [{ name = "sandbox-provider-spec", extras = ["http"], path = "vendor/sandbox_provider_spec-0.5.205-py3-none-any.whl" }]
+tools = [{ name = "sandbox-provider-spec", extras = ["http"], path = "vendor/sandbox_provider_spec-0.10.17-py3-none-any.whl" }]
 
 [[package]]
 name = "typing-extensions"
