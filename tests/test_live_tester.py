@@ -167,3 +167,20 @@ def test_the_live_suite_reads_boxrouters_own_key_for_the_provider() -> None:
     assert "BOXROUTER_CONTRIBUTED_" not in (ROOT / ".github" / "workflows" / "live.yml").read_text()
     role = steps("live")["Assume the provider's live-suite role"]["with"]["role-to-assume"]
     assert role.endswith(":role/sandbox-providers-live-${{ env.PROVIDER }}")
+
+
+def test_only_the_labelled_live_job_checks_out_fork_code_and_no_job_uses_a_cache() -> None:
+    """`allow-unsafe-pr-checkout` lets reviewed fork code run in main's cache scope, so no
+    workflow may restore or save a cache that such a run could have written."""
+    opted_in = []
+    for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        for name, job in yaml.safe_load(path.read_text())["jobs"].items():
+            for step in job.get("steps", []):
+                uses = step.get("uses", "")
+                options = step.get("with") or {}
+                assert not uses.startswith("actions/cache"), path.name
+                if uses.startswith("astral-sh/setup-uv@"):
+                    assert options.get("enable-cache") is False, path.name
+                if options.get("allow-unsafe-pr-checkout"):
+                    opted_in.append((path.name, name))
+    assert opted_in == [("live.yml", "live")]
