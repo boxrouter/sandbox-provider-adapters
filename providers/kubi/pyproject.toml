@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sps-provider-kubi"
-version = "0.1.0"
+version = "0.1.1"
 description = "Kubi (always-on Linux desktops for AI agents) as a Sandbox Provider Spec 1.1 provider"
 readme = "README.md"
 license = "LicenseRef-PolyForm-Shield-1.0.0"

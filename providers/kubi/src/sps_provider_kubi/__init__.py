@@ -327,8 +327,6 @@ class KubiProvider(Provider):
             raise SpsError("unsupported", f"Kubi has no class {request.sandbox_class!r}")
         if request.at_end != "destroyed":
             raise SpsError("unsupported", "A Kubi sandbox ends destroyed")
-        if request.secrets:
-            raise SpsError("invalid_request", "Kubi does not claim hidden_secrets")
         for gate, wanted in dict(request.requirements).items():
             variants = GATES.get(gate)
             if variants is None:
