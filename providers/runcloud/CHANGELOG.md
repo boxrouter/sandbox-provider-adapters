@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.3
+
+- Vendored SPS wheel 0.7.12 -> 0.10.17: the adapter now develops and tests against the release
+  Cloud serves, verified against the release's SHA256SUMS; `uv.lock` follows. The 0.7.12 wheel
+  still carried the create-time `secrets` field SPS removed in the 0.10 line, which is what hid
+  the stale `request.secrets` check until live runs caught it.
+
 ## 0.2.2
 
 - `files.write` gives the written file to the user commands run as. run.cloud's file writes land root-owned, and a sandbox whose image names a non-root user could read the file but not write it.
