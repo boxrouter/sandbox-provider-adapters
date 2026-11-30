@@ -7,13 +7,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sps-provider-blaxel"
-version = "0.3.15"
+version = "0.3.17"
 description = "Blaxel as a Sandbox Provider Spec 1.0 provider"
 readme = "README.md"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
 requires-python = ">=3.11"
 dependencies = [
-    "sandbox-provider-spec",
+    "sandbox-provider-spec>=0.10.13",
     "httpx>=0.28.1,<0.29",
     "websockets>=16.1.1,<17",
 ]
@@ -29,7 +29,7 @@ dev = [
 ]
 
 [tool.uv.sources]
-sandbox-provider-spec = { path = "vendor/sandbox_provider_spec-0.9.3-py3-none-any.whl" }
+sandbox-provider-spec = { path = "vendor/sandbox_provider_spec-0.10.17-py3-none-any.whl" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sps_provider_blaxel"]

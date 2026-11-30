@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.17 — 2026-11-30
+
+- No change in behaviour: a test's import order.
+
+## 0.3.16 — 2026-11-30
+
+- The terminal WebSocket dials public addresses only, follows no redirect, and no longer connects
+  through an environment proxy.
+
 ## 0.3.15 — 2026-11-30
 
 - A create that names `user_selection`, which discovery claims, is no longer refused.

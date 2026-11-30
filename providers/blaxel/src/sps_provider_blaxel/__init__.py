@@ -64,8 +64,8 @@ from sandbox_provider_spec.v1 import (
     connections,
     waiting,
 )
+from sandbox_provider_spec.v1.public_transport import connect_websocket
 from sandbox_provider_spec.v1.timing import lookup
-from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus, WebSocketException
 
 from sps_provider_blaxel import directories, dockerfile, guest, images, previews, wire
@@ -1215,10 +1215,10 @@ class BlaxelProvider(Provider):
             request.columns, request.rows, script, request.cwd
         )
         try:
-            socket = await connect(
+            socket = await connect_websocket(
                 url,
+                timeout=_TERMINAL_OPEN_S,
                 additional_headers=await self._identity(),
-                open_timeout=_TERMINAL_OPEN_S,
                 max_size=1 << 20,
             )
         except InvalidStatus as error:

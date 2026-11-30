@@ -1121,7 +1121,7 @@ def test_terminal_open_uploads_the_launcher_and_connects_to_the_runtime_host(
         connected["server"] = await _serve(shell)
         return await real(f"ws://127.0.0.1:{shell.port}")
 
-    monkeypatch.setattr(module, "connect", connect)
+    monkeypatch.setattr(module, "connect_websocket", connect)
 
     async def go() -> str:
         box = await provider.create(CreateRequest(), idempotency_key="k")

@@ -26,10 +26,10 @@ def declared(operation: str) -> int:
 from sps_provider_blaxel import (
     _DEPLOY_WAIT_S,
     _POLL_S,
-    _YOUNG_S,
     _STANDBY_POLL_CAP_S,
     _STANDBY_WAIT_S,
     _WAKE_WAIT_S,
+    _YOUNG_S,
 )
 
 CALL = 60.0  # `httpx.Timeout(60.0, connect=10.0)`, __init__.py:187: the bound of every call
