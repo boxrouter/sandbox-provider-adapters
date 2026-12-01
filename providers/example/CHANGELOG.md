@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.7
+
+- Vendor the SPS 0.11.0 wheel (the newest release, replacing 0.10.17; its SHA-256 matches the release's `SHA256SUMS`); `uv.lock` follows. Written by `scripts/refresh_example_spec.py`.
+
 ## 0.4.6
 
 - Vendor the SPS 0.10.17 wheel (the newest release, replacing 0.9.3; its SHA-256 matches the release's `SHA256SUMS`); `uv.lock` follows. Written by `scripts/refresh_example_spec.py`.
