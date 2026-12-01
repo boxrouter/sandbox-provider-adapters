@@ -79,28 +79,31 @@ def retry_after(response: httpx.Response) -> int | None:
 def failure(response: httpx.Response, what: str) -> SpsError:
     """The `SpsError` for a Blaxel error reply. The message never carries the reply's body."""
     status = response.status_code
+    details = {"upstream_status": status}
     where = f"Blaxel answered HTTP {status} to {what}"
     if status == 401:
-        return SpsError("unauthenticated", "Blaxel rejected the API key")
+        return SpsError("unauthenticated", "Blaxel rejected the API key", details=details)
     if status == 403:
-        return SpsError("forbidden", where)
+        return SpsError("forbidden", where, details=details)
     if status == 402:
-        return SpsError("quota_exceeded", where)
+        return SpsError("quota_exceeded", where, details=details)
     if status == 404:
-        return SpsError("not_found", f"{what}: not found")
+        return SpsError("not_found", f"{what}: not found", details=details)
     if status == 409:
-        return SpsError("conflict", where)
+        return SpsError("conflict", where, details=details)
     if status == 413:
-        return SpsError("too_large", where)
+        return SpsError("too_large", where, details=details)
     if status == 429:
-        return SpsError("rate_limited", where, retry_after_seconds=retry_after(response))
+        return SpsError(
+            "rate_limited", where, retry_after_seconds=retry_after(response), details=details
+        )
     if status in (400, 422):
-        return SpsError("invalid_request", where)
+        return SpsError("invalid_request", where, details=details)
     if status == 504:
-        return SpsError("timeout", where, outcome="unknown")
+        return SpsError("timeout", where, outcome="unknown", details=details)
     if status == 503:
-        return SpsError("unavailable", where, outcome="unknown")
-    return SpsError("provider_error", where, outcome="unknown")
+        return SpsError("unavailable", where, outcome="unknown", details=details)
+    return SpsError("provider_error", where, outcome="unknown", details=details)
 
 
 def error_code(response: httpx.Response) -> str | None:

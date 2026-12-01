@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.18 — 2026-12-01
+
+- Preserve the actual HTTP status in details.upstream_status on HTTP refusals without copying response bodies, headers or credentials into details. Keep native error classification and outcomes unchanged.
+
 ## 0.3.17 — 2026-11-30
 
 - No change in behaviour: a test's import order.
