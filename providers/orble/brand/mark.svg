@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320" role="img" aria-label="Orble">
+<defs>
+ <linearGradient id="frontLeft" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#DFDFE2"/><stop offset="1" stop-color="#C8C8CC"/></linearGradient>
+ <linearGradient id="frontRight" x1="0" y1="0" x2="0.9" y2="1"><stop offset="0" stop-color="#B4B4B9"/><stop offset="1" stop-color="#99999F"/></linearGradient>
+</defs>
+<path d="M35 141 L78 115 L92 153 L45 152 Z" fill="#D5D5D8" stroke="#27282B" stroke-width="19" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M241 115 L283 139 L274 155 L230 153 Z" fill="#D5D5D8" stroke="#27282B" stroke-width="19" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M79 146 C73 115 80 81 103 56 C121 37 141 32 159 32 C204 31 237 64 244 109 C247 124 245 141 242 150 L165 178 Q157 181 150 178 L79 151 Z" fill="#FBFBFC"/>
+<path d="M79 148 C73 115 80 81 103 56 C121 37 141 32 159 32 C204 31 237 64 244 109 C247 124 245 141 242 148" fill="none" stroke="#27282B" stroke-width="19" stroke-linejoin="round" stroke-linecap="round"/>
+<ellipse cx="168.0" cy="105.0" rx="11" ry="14.8" transform="rotate(-12 168 105)" fill="#252629"/>
+<ellipse cx="208.5" cy="99.5" rx="10.5" ry="13.5" transform="rotate(-12 208.5 99.5)" fill="#252629"/>
+<path d="M34 139 L149 173 Q157 178 161 176 L161 281 Q152 284 145 281 L51 239 Q34 232 34 211 Z" fill="url(#frontLeft)"/>
+<path d="M160 176 Q165 176 171 173 L284 139 L284 211 Q284 230 268 239 L174 281 Q164 287 160 281 Z" fill="url(#frontRight)"/>
+<path d="M160 181 L160 265 Q160 276 167 281" fill="none" stroke="#DFDFE2" stroke-width="2.3" opacity="0.23"/>
+<path d="M35 139 L149 173 Q159 179 170 173 L283 139 Q286 142 286 151 L286 210 Q286 231 269 240 L174 281 Q159 288 145 281 L52 239 Q34 232 34 211 L34 151 Q34 143 35 139 Z" fill="none" stroke="#27282B" stroke-width="19" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>
