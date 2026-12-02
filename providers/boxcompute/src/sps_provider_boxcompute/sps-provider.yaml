@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: BoxRouter, Inc.
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+provider_id: boxcompute
+name: BoxCompute
+spec_version: "1.1"
+credential_fields:
+  - name: api_key
+    secret: true
+    description: "BoxCompute API key"
+  - name: workspace_id
+    secret: false
+    description: "Owned BoxCompute workspace ID selected for this adapter"
+api_domains: [api.boxcompute.ai]
