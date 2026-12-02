@@ -1088,7 +1088,7 @@ provides-extras = ["blaxel", "browser", "daytona", "docker", "e2b", "http", "kub
 
 [[package]]
 name = "sps-provider-blaxel"
-version = "0.3.19"
+version = "0.3.20"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

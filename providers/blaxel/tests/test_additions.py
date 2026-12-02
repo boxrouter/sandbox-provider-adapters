@@ -866,6 +866,24 @@ def test_deleting_an_image_that_a_sandbox_still_uses_is_accepted_and_swept_later
     assert removed == [first.id]
 
 
+def test_deleting_an_image_whose_build_never_ends_does_not_wait_for_it(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blaxel deletes the record and image of a build that is still BUILDING at once, and a hung
+    build stays there for hours: the delete sends both deletes and does not wait for it to settle."""
+    monkeypatch.setattr(images, "SETTLE_LIMIT_S", 0.2)
+    box = fake.provider()
+    made = run(box.image_prepare(ImageRequest(DockerfileSource("FROM a\n")), idempotency_key="h1"))
+    fake.sandboxes[made.id]["status"] = "BUILDING"
+    fake.images[made.id] = {
+        "metadata": {"name": made.id, "status": "BUILDING"},
+        "spec": {"tags": []},
+    }
+    assert run(box.image_delete(made.id)).state == "deleted"
+    assert fake.sandboxes[made.id]["status"] == "DELETING"
+    assert made.id not in fake.images
+
+
 def test_an_image_is_ready_only_when_blaxel_lists_its_tag(fake: Fake) -> None:
     box = fake.provider()
     made = run(box.image_prepare(ImageRequest(DockerfileSource("FROM a\n")), idempotency_key="t1"))

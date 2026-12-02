@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sps-provider-blaxel"
-version = "0.3.19"
+version = "0.3.20"
 description = "Blaxel as a Sandbox Provider Spec 1.0 provider"
 readme = "README.md"
 license = "LicenseRef-PolyForm-Shield-1.0.0"

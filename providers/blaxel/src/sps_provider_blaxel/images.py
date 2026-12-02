@@ -70,6 +70,11 @@ _CHUNK = 1 << 16
 _DELETE_EVENT = "ai.blaxel.controlplane.api.delete"
 _RESERVED = ("Dockerfile", "blaxel.toml")
 _BUILDING = frozenset({"DEPLOYING", "UPDATING", "CREATED", "UPLOADING", "BUILDING"})
+# Blaxel deletes a record and its image at once while the builder still runs (BUILDING, measured
+# 2026-12-02), so a build that hangs there is removed, not waited for; the other states refuse it.
+# The builder is not stopped: a build that ends later lists its image again, and `sweep` removes it
+# on a later prepare.
+_DELETE_REFUSED = _BUILDING - {"BUILDING"}
 
 
 def is_record(native: dict[str, Any]) -> bool:
@@ -361,11 +366,11 @@ async def list_images(
 
 
 async def _settled(p: BlaxelProvider, name: str) -> None:
-    """Wait until the record is no longer deploying."""
+    """Wait until Blaxel accepts a delete of the record."""
     deadline = asyncio.get_running_loop().time() + SETTLE_LIMIT_S
     while asyncio.get_running_loop().time() < deadline:
         native = await _native(p, name)
-        if native is None or native["status"] not in _BUILDING:
+        if native is None or native["status"] not in _DELETE_REFUSED:
             return
         await waiting.pause(0.5)
     raise SpsError("timeout", "The image's record did not settle", outcome="unknown")
@@ -402,7 +407,7 @@ async def delete(p: BlaxelProvider, image_id: str) -> ImageDeleteResult:
     p._image_users.pop(image_id, None)
     where = quote(image_id, safe="")
     repeat = _deleted(native)
-    if native["status"] in _BUILDING:
+    if native["status"] in _DELETE_REFUSED:
         # Blaxel refuses to delete a sandbox that is still deploying; the image is built by then
         # and the deployment takes seconds, so wait for it rather than send the delete twice.
         await _settled(p, image_id)

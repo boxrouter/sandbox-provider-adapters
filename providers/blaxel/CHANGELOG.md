@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.20 — 2026-12-02
+
+- Deleting an image whose build Blaxel still reports as BUILDING no longer waits up to two minutes for it and then fails with `timeout`: Blaxel deletes such a record and its image at once, so a build that never ends is removed.
+
 ## 0.3.19 — 2026-12-02
 
 - Refuse lifetime requests for public preview links before provider effects; private links continue to use native expiring tokens.
