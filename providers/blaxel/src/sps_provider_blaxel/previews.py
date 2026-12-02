@@ -79,6 +79,8 @@ async def link(
     if access not in ("public", "private"):
         raise SpsError("invalid_request", "access is public or private")
     if access == "public":
+        if lifetime_seconds is not None:
+            raise SpsError("unsupported", "Public preview links do not support a lifetime")
         url = await _preview(p, sandbox_id, port, True)
         return PreviewLink(
             url=url, headers={}, expires_at=None, id=f"sps-{port}-public", access="public"

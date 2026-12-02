@@ -1050,14 +1050,14 @@ wheels = [
 
 [[package]]
 name = "sandbox-provider-spec"
-version = "0.10.17"
-source = { path = "vendor/sandbox_provider_spec-0.10.17-py3-none-any.whl" }
+version = "0.11.0"
+source = { path = "vendor/sandbox_provider_spec-0.11.0-py3-none-any.whl" }
 dependencies = [
     { name = "jsonschema" },
     { name = "pyyaml" },
 ]
 wheels = [
-    { filename = "sandbox_provider_spec-0.10.17-py3-none-any.whl", hash = "sha256:5d3c0d57753cea8c9f770b8af109fc395a1a9334f2214b90448d3c71e5916942" },
+    { filename = "sandbox_provider_spec-0.11.0-py3-none-any.whl", hash = "sha256:6815fe9dd7dca9ed3fc3286b118e4c8994a775e34f19275d36ac3a19e8f10027" },
 ]
 
 [package.optional-dependencies]
@@ -1088,7 +1088,7 @@ provides-extras = ["blaxel", "browser", "daytona", "docker", "e2b", "http", "kub
 
 [[package]]
 name = "sps-provider-blaxel"
-version = "0.3.18"
+version = "0.3.19"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -1105,14 +1105,14 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.28.1,<0.29" },
-    { name = "sandbox-provider-spec", path = "vendor/sandbox_provider_spec-0.10.17-py3-none-any.whl" },
+    { name = "sandbox-provider-spec", path = "vendor/sandbox_provider_spec-0.11.0-py3-none-any.whl" },
     { name = "websockets", specifier = ">=16.1.1,<17" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "pytest", specifier = "==9.1.1" },
-    { name = "sandbox-provider-spec", extras = ["blaxel"], path = "vendor/sandbox_provider_spec-0.10.17-py3-none-any.whl" },
+    { name = "sandbox-provider-spec", extras = ["blaxel"], path = "vendor/sandbox_provider_spec-0.11.0-py3-none-any.whl" },
 ]
 
 [[package]]

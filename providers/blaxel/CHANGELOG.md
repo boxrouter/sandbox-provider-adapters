@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.19 — 2026-12-02
+
+- Refuse lifetime requests for public preview links before provider effects; private links continue to use native expiring tokens.
+
 ## 0.3.18 — 2026-12-01
 
 - Preserve the actual HTTP status in details.upstream_status on HTTP refusals without copying response bodies, headers or credentials into details. Keep native error classification and outcomes unchanged.
