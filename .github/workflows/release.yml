@@ -1,3 +1,4 @@
+# workflow-kind: action
 name: release
 
 # One release per merge that changes a provider. The tag is the version. A dedicated release App
@@ -40,29 +41,9 @@ jobs:
           owner: boxrouter
           repositories: sandbox-provider-adapters
           permission-contents: write
-      - name: Dispatch App token (Cloud workflows only)
-        id: dispatch_app
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
-        with:
-          app-id: ${{ vars.BOXROUTER_APP_ID }}
-          private-key: ${{ secrets.BOXROUTER_APP_PRIVATE_KEY }}
-          owner: boxrouter
-          repositories: cloud
-          permission-actions: write
-      - name: Infra App token (infra workflows only)
-        id: infra_app
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
-        with:
-          app-id: ${{ vars.BOXROUTER_APP_ID }}
-          private-key: ${{ secrets.BOXROUTER_APP_PRIVATE_KEY }}
-          owner: boxrouter
-          repositories: infra
-          permission-actions: write
-          permission-contents: read
       - name: Build the release files
         run: uv run --locked python scripts/release.py build --out dist
       - name: Tag and publish the release
-        id: tag
         env:
           GH_TOKEN: ${{ steps.release_app.outputs.token }}
           SHA: ${{ github.sha }}
@@ -75,23 +56,3 @@ jobs:
           git push "$remote" "refs/tags/$tag"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$tag" --notes "Provider release $tag at $SHA." dist/*
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - name: Dispatch Cloud's repin
-        env:
-          GH_TOKEN: ${{ steps.dispatch_app.outputs.token }}
-          TAG: ${{ steps.tag.outputs.tag }}
-        run: |
-          gh workflow run repin.yml --repo boxrouter/cloud --ref main \
-            -f repo=boxrouter/sandbox-provider-adapters -f tag="$TAG"
-      - name: Dispatch the live-suite roles
-        # Every provider folder on main gets the role its live.yml job assumes. Infra's guarded
-        # targeted apply plans only module.contributed_provider_ci and may only create those roles
-        # (policies/targeted-apply.json, module_scopes); with no new folder its plan is empty.
-        env:
-          GH_TOKEN: ${{ steps.infra_app.outputs.token }}
-        run: |
-          set -eu
-          sha=$(gh api repos/boxrouter/infra/commits/main --jq .sha)
-          gh workflow run tofu.yml --repo boxrouter/infra --ref main \
-            -f root=stacks/account -f mode=apply \
-            -f targets=create=module.contributed_provider_ci -f expected_source_sha="$sha"
