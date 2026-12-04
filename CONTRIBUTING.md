@@ -9,7 +9,7 @@
    - **Ask us, if your API is public.** We write it for you. This usually takes longer, because we fit it in around other work.
 3. **Register.** A pull request to this repository adds `providers/<provider_id>/`: your server's base URL or the adapter, and your brand files. You open it, or we do when we wrote the adapter. BoxRouter reviews it, including any code and its safety, then merges it.
 4. **We sign up, you add credits.** An automatic release carries your registration to BoxRouter's service. BoxRouter signs up for its own company account with you and stores that account's key itself, the way it holds every provider's. You add credits to that account for the tests BoxRouter runs: send credit or promo codes to <support@boxrouter.ai>, never in a pull request, an issue or a commit. No credential of yours is ever asked for.
-5. **Open a Slack channel.** Create a Slack channel with your team and invite us. We send the address to invite when we reply to your application, and use the channel to reach you when a test fails.
+5. **Open a Slack channel.** Create an external Slack channel with your team and invite <infra@boxrouter.ai>. We use the channel to reach you when a test fails.
 6. **Go live.** Going live is automatic once the tests pass on BoxRouter's account. The tester runs against it every 30 minutes. When the required operations pass, local acceptance runs and BoxRouter creates a price version from the prices your discovery reports. Then it turns your provider on for customers who connect their own account with you and pay you directly.
 
 The [implement guide](https://boxrouter.ai/docs/providers/implement) takes a provider to a passing tester run; the rest of this page is step 3 in detail.
