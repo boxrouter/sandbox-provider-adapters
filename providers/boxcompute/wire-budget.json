@@ -1,0 +1,20 @@
+{
+  "warm": "API key and workspace ID are held by the provider object; sandbox IDs are supplied per operation",
+  "operations": {
+    "cost": {"exchanges": 1},
+    "cost[deleted fallback]": {"exchanges": 2},
+    "create": {"exchanges": 1, "poll": {"first_s": 0.25, "factor": 2, "cap_s": 5}, "max_s": 120},
+    "destroy": {"exchanges": 1},
+    "files_list": {"exchanges": 1},
+    "files_mkdir": {"exchanges": 1},
+    "files_read": {"exchanges": "ceil(file_bytes / 8388608)"},
+    "files_remove": {"exchanges": 1},
+    "files_write": {"exchanges": 1},
+    "files_exists": {"exchanges": 1},
+    "get": {"exchanges": 1},
+    "list": {"exchanges": 1},
+    "pause": {"exchanges": 1},
+    "resume": {"exchanges": 1},
+    "run": {"exchanges": 1, "max_s": 910}
+  }
+}
