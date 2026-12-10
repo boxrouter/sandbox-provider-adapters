@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+provider_id: boxlite
+name: BoxLite Cloud
+spec_version: "1.1"
+credential_fields:
+  - name: api_key
+    secret: true
+    description: "BoxLite Cloud organization API key"
+api_domains: [api.boxlite.ai]
