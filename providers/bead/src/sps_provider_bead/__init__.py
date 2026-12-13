@@ -288,6 +288,7 @@ class BeadProvider(Provider):
         async def chunks():
             count = 0
             try:
+                yield b""
                 async for part in response.aiter_bytes(65536):
                     count += len(part)
                     if count > facts.LIMITS.file_bytes:
@@ -300,7 +301,9 @@ class BeadProvider(Provider):
             finally:
                 await response.aclose()
 
-        return FileStream(size, chunks())
+        stream = chunks()
+        await anext(stream)  # Set up cleanup even if the caller closes before reading.
+        return FileStream(size, stream)
 
     async def files_write(self, sandbox_id, path, data: AsyncIterable[bytes], *, size, user=None):
         _file_path(path)

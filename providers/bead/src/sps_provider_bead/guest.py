@@ -183,7 +183,7 @@ with sqlite3.connect(file, timeout=5) as database:
         for stream, offset in enumerate(cursor):
             rows = database.execute(
                 "SELECT first, last, data FROM output WHERE stream = ? AND last > ?"
-                " ORDER BY first LIMIT 4", (stream, offset)
+                " ORDER BY first", (stream, offset)
             )
             for first, last, data in rows:
                 gap |= first > offset

@@ -7,7 +7,7 @@ from sandbox_provider_spec.v1 import Discovery, Image, Limits, Price, ProviderIn
 SIZES = ((1, 2048, 20480), (2, 4096, 40960), (4, 8192, 40960),
          (8, 16384, 81920), (16, 32768, 163840))
 LIMITS = Limits(
-    file_bytes=1024**3, run_timeout_ms=60000, output_bytes=16 * 1024**2,
+    file_bytes=1024**3, run_timeout_ms=600000, output_bytes=16 * 1024**2,
     wait_ms=30000, process_output_bytes=1024**2, process_retention_seconds=600,
     list_limit=100, cost_final_within_seconds=172800,
 )
