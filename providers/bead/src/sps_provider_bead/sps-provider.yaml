@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: BoxRouter, Inc.
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+provider_id: bead
+name: bead
+spec_version: "1.1"
+credential_fields:
+  - name: api_key
+    secret: true
+    description: "bead organization key with compute read, compute write and billing read"
+api_domains: [api.bead.run, ".bead.run"]
