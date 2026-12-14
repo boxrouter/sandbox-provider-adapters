@@ -39,17 +39,21 @@ def _header(size: int) -> bytes:
     return bytes(header)
 
 
+def _length_error(message: str) -> SpsError:
+    return SpsError("invalid_request", message, outcome="unknown")
+
+
 async def _upload_chunks(data: AsyncIterable[bytes], size: int) -> AsyncIterator[bytes]:
     yield _header(size)
     remaining = size
     async for chunk in data:
         if len(chunk) > remaining:
-            raise SpsError("invalid_request", "File body exceeds its declared length")
+            raise _length_error("File body exceeds its declared length")
         remaining -= len(chunk)
         if chunk:
             yield chunk
     if remaining:
-        raise SpsError("invalid_request", "File body ended before its declared length")
+        raise _length_error("File body ended before its declared length")
     yield bytes(_padding(size)) + TRAILER
 
 
@@ -226,7 +230,7 @@ class UploadSource:
         while size:
             await self._fill()
             if not self._buffer:
-                raise SpsError("invalid_request", "File body ended before its declared length")
+                raise _length_error("File body ended before its declared length")
             count = min(size, len(self._buffer), CHUNK)
             yield bytes(self._buffer[:count])
             self._buffer = self._buffer[count:]
@@ -235,7 +239,7 @@ class UploadSource:
     async def finish(self) -> None:
         await self._fill()
         if self._buffer:
-            raise SpsError("invalid_request", "File body exceeds its declared length")
+            raise _length_error("File body exceeds its declared length")
 
 
 async def _put(cloud: Cloud, box: str, staged: str, data: AsyncIterable[bytes], size: int) -> None:

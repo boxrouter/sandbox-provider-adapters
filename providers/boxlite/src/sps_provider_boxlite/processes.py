@@ -34,6 +34,7 @@ operation, path, parameters = sys.argv[1:]
 path = Path(path)
 options = json.loads(parameters)
 db_path = path / "output.sqlite3"
+CWD_NOT_FOUND = b"D"
 
 
 def state_at(db):
@@ -69,8 +70,15 @@ def supervise(ready):
                            PRIMARY KEY(stream, start));
     """)
     try:
+        if options["cwd"] is not None:
+            try:
+                os.chdir(options["cwd"])
+            except FileNotFoundError:
+                db.close()
+                os.write(ready, CWD_NOT_FOUND)
+                return
         child = subprocess.Popen(
-            options["argv"], cwd=options["cwd"], env={**os.environ, **options["env"]},
+            options["argv"], env={**os.environ, **options["env"]},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
     except (OSError, ValueError) as error:
@@ -130,6 +138,9 @@ def start():
         os.close(ready)
         started = os.read(receiver, 1)
         os.close(receiver)
+        if started == CWD_NOT_FOUND:
+            rmtree(path, ignore_errors=True)
+            return 44
         return 0 if started == b"1" else 1
     os.close(receiver)
     os.setsid()
@@ -231,6 +242,8 @@ async def start(cloud: Cloud, box: str, sandbox_id: str, request: ProcessStartRe
     )
     execution = await launch(cloud, box, _GUEST, "start", _ROOT + process_id, options)
     state = await wait(cloud, execution)
+    if state.get("exit_code") == 44:
+        raise SpsError("not_found", "Working directory does not exist")
     if state.get("exit_code") != 0:
         raise SpsError("provider_error", "BoxLite could not start the process supervisor")
     started = state.get("started_at")

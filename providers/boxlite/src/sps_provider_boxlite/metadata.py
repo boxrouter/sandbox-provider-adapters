@@ -18,7 +18,9 @@ MAX_METADATA_BYTES = 64 * 1024
 NAME_PREFIX = "sps-boxlite-"
 
 
-def encode_metadata(labels: Mapping[str, str], lifetime: int) -> bytes:
+def encode_metadata(
+    labels: Mapping[str, str], lifetime: int | None, resources: Mapping[str, object] | None = None
+) -> bytes:
     try:
         if len(labels) > 32 or any(
             not isinstance(key, str)
@@ -28,8 +30,12 @@ def encode_metadata(labels: Mapping[str, str], lifetime: int) -> bytes:
             for key, value in labels.items()
         ):
             raise ValueError("invalid label map")
+        metadata: dict[str, object] = {"labels": dict(labels), "lifetime": lifetime}
+        # Different SPS floors can round up to the same native allocation.
+        if resources:
+            metadata["resources"] = dict(resources)
         return json.dumps(
-            {"labels": dict(labels), "lifetime": lifetime},
+            metadata,
             ensure_ascii=False,
             separators=(",", ":"),
             sort_keys=True,
@@ -63,15 +69,27 @@ async def read_labels(cloud: Cloud, path: str, digest: str) -> dict[str, str]:
     raise SpsError("provider_error", "BoxLite sandbox metadata has invalid labels")
 
 
-async def provision_metadata(cloud: Cloud, path: str, metadata: bytes) -> None:
+async def _metadata_present(cloud: Cloud, path: str, digest: str) -> bool:
     try:
-        await read_labels(cloud, path, sha256(metadata).hexdigest())
-        return
+        await read_labels(cloud, path, digest)
     except SpsError as error:
-        if error.code != "not_found":
-            raise
+        if error.code == "not_found":
+            return False
+        raise
+    return True
+
+
+async def provision_metadata(cloud: Cloud, path: str, metadata: bytes) -> None:
+    digest = sha256(metadata).hexdigest()
+    if await _metadata_present(cloud, path, digest):
+        return
 
     async def contents() -> AsyncIterator[bytes]:
         yield metadata
 
-    await upload(cloud, path, PATH, contents(), len(metadata))
+    try:
+        await upload(cloud, path, PATH, contents(), len(metadata))
+    except SpsError as error:
+        # A lost reply to the atomic replace can leave the complete file in place.
+        if error.outcome != "unknown" or not await _metadata_present(cloud, path, digest):
+            raise

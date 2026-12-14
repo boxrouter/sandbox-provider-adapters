@@ -11,8 +11,21 @@ import pytest
 from sandbox_provider_spec.v1 import SpsError
 
 from sps_provider_boxlite import BoxLiteProvider
+from sps_provider_boxlite.metadata import name_for
 
 BOX = "/v1/org-1/boxes/box-one"
+
+
+def transfer_provider(handler):
+    def route(request):
+        if request.url.path == "/v1/me":
+            return httpx.Response(200, json={"path_prefix": "org-1"})
+        if request.url.path == BOX:
+            assert request.method == "GET"
+            return httpx.Response(200, json={"box_id": "box-one", "name": name_for("a" * 32, b"")})
+        return handler(request)
+
+    return BoxLiteProvider({"api_key": "offline"}, transport=httpx.MockTransport(route))
 
 
 def packed(payload):
@@ -35,8 +48,6 @@ def test_files_write_stages_archive_before_atomic_replace():
 
     def route(request):
         path = request.url.path
-        if path == "/v1/me":
-            return httpx.Response(200, json={"path_prefix": "org-1"})
         if path == BOX + "/files":
             staged = request.url.params["path"]
             assert staged.startswith("/opt/.sps-upload-")
@@ -56,7 +67,7 @@ def test_files_write_stages_archive_before_atomic_replace():
         return httpx.Response(200, json={"status": "completed", "exit_code": 0})
 
     async def scenario():
-        adapter = BoxLiteProvider({"api_key": "offline"}, transport=httpx.MockTransport(route))
+        adapter = transfer_provider(route)
         try:
             written = await adapter.files_write("box-one", target, pieces(), size=12)
             assert written.path == target and written.size == 12
@@ -75,13 +86,11 @@ def test_files_read_detects_archive_cut_after_file_payload(complete):
         archive = archive[: 512 + len(payload)]
 
     def route(request):
-        if request.url.path == "/v1/me":
-            return httpx.Response(200, json={"path_prefix": "org-1"})
         assert request.url.path == BOX + "/files"
         return httpx.Response(200, content=archive)
 
     async def scenario():
-        adapter = BoxLiteProvider({"api_key": "offline"}, transport=httpx.MockTransport(route))
+        adapter = transfer_provider(route)
         try:
             file = await adapter.files_read("box-one", "/opt/boxlite.txt")
             assert file.size == len(payload)
@@ -105,8 +114,6 @@ def test_large_upload_splits_across_caller_boundaries_and_commits_once(monkeypat
 
     def route(request):
         path = request.url.path
-        if path == "/v1/me":
-            return httpx.Response(200, json={"path_prefix": "org-1"})
         if path == BOX + "/files":
             with tarfile.open(fileobj=io.BytesIO(request.content)) as archive:
                 entry = archive.getmember("payload")
@@ -119,7 +126,7 @@ def test_large_upload_splits_across_caller_boundaries_and_commits_once(monkeypat
         return httpx.Response(200, json={"status": "completed", "exit_code": 0})
 
     async def scenario():
-        adapter = BoxLiteProvider({"api_key": "offline"}, transport=httpx.MockTransport(route))
+        adapter = transfer_provider(route)
         try:
             await adapter.files_write("box-one", target, pieces(), size=12)
         finally:
@@ -136,15 +143,15 @@ def test_large_upload_splits_across_caller_boundaries_and_commits_once(monkeypat
     asyncio.run(scenario())
 
 
-def test_interrupted_multipart_upload_never_commits(monkeypatch):
-    monkeypatch.setattr("sps_provider_boxlite.transfer.UPLOAD_PART_BYTES", 5)
+@pytest.mark.parametrize("part_size", [100, 5], ids=["single", "multipart"])
+@pytest.mark.parametrize("size", [15, 10], ids=["short", "long"])
+def test_wrong_length_never_commits(monkeypatch, part_size, size):
+    monkeypatch.setattr("sps_provider_boxlite.transfer.UPLOAD_PART_BYTES", part_size)
     uploaded = []
     command_sources = []
 
     def route(request):
         path = request.url.path
-        if path == "/v1/me":
-            return httpx.Response(200, json={"path_prefix": "org-1"})
         if path == BOX + "/files":
             uploaded.append(request.url.params["path"].rsplit("/", 1)[-1])
             return httpx.Response(204)
@@ -155,17 +162,23 @@ def test_interrupted_multipart_upload_never_commits(monkeypatch):
         return httpx.Response(200, json={"status": "completed", "exit_code": 0})
 
     async def scenario():
-        adapter = BoxLiteProvider({"api_key": "offline"}, transport=httpx.MockTransport(route))
+        adapter = transfer_provider(route)
         try:
             with pytest.raises(SpsError) as error:
-                await adapter.files_write("box-one", "/opt/boxlite.txt", pieces(), size=15)
+                await adapter.files_write("box-one", "/opt/boxlite.txt", pieces(), size=size)
             assert error.value.code == "invalid_request"
+            assert error.value.outcome == "unknown"
         finally:
             await adapter.aclose()
-        assert uploaded == ["0", "1"]
-        assert len(command_sources) == 2
-        assert "mkdir" in command_sources[0]
-        assert "rmtree" in command_sources[1]
+        if part_size < size:
+            assert uploaded == ["0", "1"]
+            assert len(command_sources) == 2
+            assert "mkdir" in command_sources[0]
+            assert "rmtree" in command_sources[1]
+        else:
+            assert not uploaded
+            assert len(command_sources) == 1
+            assert "unlink" in command_sources[0]
 
     asyncio.run(scenario())
 
@@ -179,8 +192,6 @@ def test_file_write_to_directory_is_invalid_request(tmp_path, monkeypatch, part_
 
     def route(request):
         path = request.url.path
-        if path == "/v1/me":
-            return httpx.Response(200, json={"path_prefix": "org-1"})
         if path == BOX + "/files":
             destination = Path(request.url.params["path"])
             with tarfile.open(fileobj=io.BytesIO(request.content)) as archive:
@@ -196,7 +207,7 @@ def test_file_write_to_directory_is_invalid_request(tmp_path, monkeypatch, part_
         )
 
     async def scenario():
-        adapter = BoxLiteProvider({"api_key": "offline"}, transport=httpx.MockTransport(route))
+        adapter = transfer_provider(route)
         try:
             with pytest.raises(SpsError) as error:
                 await adapter.files_write("box-one", str(target), pieces(), size=12)

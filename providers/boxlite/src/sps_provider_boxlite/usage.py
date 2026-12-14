@@ -1,34 +1,47 @@
 # SPDX-License-Identifier: PolyForm-Shield-1.0.0
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from sandbox_provider_spec.v1 import Cost, CostLine, SpsError
 
 from .cloud import timestamp
 
+COST_FINAL_WITHIN_SECONDS = 600
+
 
 def usage_cost(
-    sandbox_id: str, document: dict[str, Any], *, native_created_at: datetime | None = None
+    sandbox_id: str,
+    document: dict[str, Any],
+    *,
+    box: dict[str, Any] | None,
+    response_date: str | None,
 ) -> Cost:
     try:
         latest_end, lines = _period_lines(document["periods"])
-        as_of = latest_end if latest_end is not None else native_created_at
-        if as_of is None:
-            raise SpsError("unavailable", "BoxLite has no timestamp for the empty usage record")
-
-        # The caller compares the archived period end with its Box deletion time.
+        # A stopped Box can have old archived compute periods while still billing disk.
+        final = False
+        if latest_end is None:
+            if box is None:
+                raise SpsError("unavailable", "BoxLite has no timestamp for the empty usage record")
+            as_of = timestamp(box["created_at"])
+        else:
+            as_of = latest_end
+            if box is None:
+                now = parsedate_to_datetime(response_date) if response_date else datetime.now(UTC)
+                final = now - latest_end >= timedelta(seconds=COST_FINAL_WITHIN_SECONDS)
         return Cost(
             sandbox_id=sandbox_id,
-            status="accruing",
+            status="final" if final else "accruing",
             total_usd=None,
             source="usage",
             as_of=as_of,
             lines=tuple(lines),
         )
-    except (KeyError, TypeError, ValueError, AttributeError, InvalidOperation):
-        raise SpsError("provider_error", "BoxLite Cloud returned invalid usage periods") from None
+    except (KeyError, TypeError, ValueError, AttributeError, InvalidOperation, OverflowError):
+        raise SpsError("provider_error", "BoxLite Cloud returned invalid usage data") from None
 
 
 def _period_lines(periods: list[dict[str, Any]]) -> tuple[datetime | None, list[CostLine]]:

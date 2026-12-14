@@ -28,13 +28,21 @@ def check_response(response: httpx.Response) -> None:
         return
     try:
         detail = response.json()
-        upstream_code = detail.get("code") if isinstance(detail, dict) else None
     except ValueError:
-        upstream_code = None
+        detail = None
+    upstream_code = detail.get("code") if isinstance(detail, dict) else None
+    message = detail.get("message") if isinstance(detail, dict) else None
     if upstream_code in ("idempotency_request_mismatch", "idempotency_in_progress"):
         code = "conflict"
     elif upstream_code == "idempotency_outcome_unknown":
         code = "unavailable"
+    elif (
+        status == 400
+        and isinstance(message, str)
+        and message.startswith("Requested resources exceed per-box limits:")
+    ):
+        # Cloud currently sends this plan denial as a 400 without a dedicated code.
+        code = "quota_exceeded"
     else:
         code = {
             400: "invalid_request",
@@ -57,6 +65,18 @@ def check_response(response: httpx.Response) -> None:
         f"BoxLite Cloud returned HTTP {status}",
         outcome="unknown" if code in ("provider_error", "unavailable", "timeout") else "failed",
         retry_after_seconds=retry_after,
+    )
+
+
+def response_document(response: httpx.Response) -> dict[str, Any]:
+    try:
+        document = response.json(parse_float=Decimal)
+        if isinstance(document, dict):
+            return document
+    except ValueError:
+        pass
+    raise SpsError(
+        "provider_error", "BoxLite Cloud returned an invalid document", outcome="unknown"
     )
 
 
@@ -101,12 +121,4 @@ class Cloud:
 
     async def document(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         response = await self.request(method, path, **kwargs)
-        try:
-            document = response.json(parse_float=Decimal)
-            if isinstance(document, dict):
-                return document
-        except ValueError:
-            pass
-        raise SpsError(
-            "provider_error", "BoxLite Cloud returned an invalid document", outcome="unknown"
-        )
+        return response_document(response)

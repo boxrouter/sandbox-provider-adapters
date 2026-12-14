@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterable, Mapping
 from datetime import datetime
 from decimal import Decimal
+from math import ceil, isfinite
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -31,25 +32,51 @@ from sandbox_provider_spec.v1 import (
     SpsError,
 )
 
-from .cloud import Cloud, timestamp
+from .cloud import Cloud, response_document, timestamp
 from .commands import OUTPUT_BYTES, RUN_TIMEOUT_MS, run
 from .metadata import encode_metadata, metadata_digest, name_for, provision_metadata, read_labels
 from .processes import RETAINED_BYTES, RETENTION_SECONDS, WAIT_MS
 from .processes import output as process_page
 from .processes import start as start_process
 from .transfer import FILE_BYTES, download, upload
-from .usage import usage_cost
+from .usage import COST_FINAL_WITHIN_SECONDS, usage_cost
 
 IMAGE = "python:3.12-slim"
-CPU = 2
-MEMORY_MIB = 4096
+CPU_STEP = 0.125
+MIN_CPU, MAX_CPU = CPU_STEP, 16
+MIN_MEMORY_MIB, MAX_MEMORY_MIB = 128, 32768
+DEFAULT_CPU, DEFAULT_MEMORY_MIB = 1, 2048
 MAX_LIFETIME_SECONDS = 86_400
-RESOURCES = {"cpu": CPU, "memory_mib": MEMORY_MIB}
 
 
 def _replay_key(operation: str, key: str) -> str:
     # SPS keys are opaque, while BoxLite Cloud accepts UUIDs only.
     return str(uuid5(NAMESPACE_URL, f"sps.boxlite.ai/{operation}/{key}"))
+
+
+def _allocation(resources: Mapping[str, object]) -> tuple[int | float, int]:
+    if not resources:
+        return DEFAULT_CPU, DEFAULT_MEMORY_MIB
+    if resources.keys() - {"cpu_min", "memory_min_mib"}:
+        raise SpsError("unsupported", "BoxLite accepts CPU and memory floors")
+
+    # The SPS matcher uses the low end of an unrequested dimension of a range.
+    cpu = resources.get("cpu_min", MIN_CPU)
+    memory = resources.get("memory_min_mib", MIN_MEMORY_MIB)
+    if (
+        isinstance(cpu, bool)
+        or not isinstance(cpu, (int, float))
+        or (isinstance(cpu, float) and not isfinite(cpu))
+        or cpu <= 0
+    ):
+        raise SpsError("invalid_request", "cpu_min must be a positive finite number")
+    if isinstance(memory, bool) or not isinstance(memory, int) or memory <= 0:
+        raise SpsError("invalid_request", "memory_min_mib must be a positive integer")
+    if cpu > MAX_CPU or memory > MAX_MEMORY_MIB:
+        raise SpsError("unsupported", "Requested size exceeds the BoxLite class limits")
+
+    cores = ceil(cpu / CPU_STEP) * CPU_STEP
+    return int(cores) if cores.is_integer() else cores, max(memory, MIN_MEMORY_MIB)
 
 
 def _create_body(request: CreateRequest) -> dict[str, Any]:
@@ -67,18 +94,14 @@ def _create_body(request: CreateRequest) -> dict[str, Any]:
         or request.router_volume is not None
     ):
         raise SpsError("unsupported", "The BoxLite class cannot serve these requirements")
-    if any(
-        field not in RESOURCES or value != RESOURCES[field]
-        for field, value in request.resources.items()
-    ):
-        raise SpsError("unsupported", "The BoxLite class offers 2 vCPU and 4096 MiB")
+    cpu, memory = _allocation(request.resources)
     lifetime = request.lifetime_seconds if request.lifetime_seconds is not None else 300
     if request.at_end != "destroyed" or not 0 < lifetime <= MAX_LIFETIME_SECONDS:
         raise SpsError("unsupported", "Unsupported BoxLite lifetime")
     return {
         "image": IMAGE,
-        "cpus": CPU,
-        "memory_mib": MEMORY_MIB,
+        "cpus": cpu,
+        "memory_mib": memory,
         "env": dict(request.env),
         # BoxRouter owns the absolute lease. An idle timer can end a running process early.
         "auto_stop": 0,
@@ -86,14 +109,17 @@ def _create_body(request: CreateRequest) -> dict[str, Any]:
     }
 
 
-def _sandbox(
-    document: dict[str, Any], labels: Mapping[str, str], *, destroyed: bool = False
-) -> Sandbox:
+def _managed_digest(document: Mapping[str, Any], sandbox_id: str) -> str:
+    # Cloud accepts a name in place of an ID. SPS operations must target the exact ID.
+    digest = metadata_digest(document)
+    if digest is None or document.get("box_id") != sandbox_id:
+        raise SpsError("not_found", "BoxLite sandbox does not exist")
+    return digest
+
+
+def _sandbox(document: dict[str, Any], labels: Mapping[str, str]) -> Sandbox:
     created_at = timestamp(document["created_at"])
-    running = document["status"] == "running"
-    state = "destroyed" if destroyed else "running" if running else "stopped"
-    if not destroyed and document["status"] == "paused":
-        state = "paused"
+    state = document["status"] if document["status"] in ("running", "paused") else "stopped"
     return Sandbox(
         id=document["box_id"],
         sandbox_class="default",
@@ -135,6 +161,7 @@ class BoxLiteProvider(Provider):
                 RETAINED_BYTES,
                 RETENTION_SECONDS,
                 100,
+                cost_final_within_seconds=COST_FINAL_WITHIN_SECONDS,
             ),
             classes=(
                 SandboxClass(
@@ -142,16 +169,29 @@ class BoxLiteProvider(Provider):
                     name="Linux microVM",
                     ready=False,
                     resources={
-                        "sizes": [{"cpu": CPU, "memory_mib": MEMORY_MIB}],
-                        "default_size": {"cpu": CPU, "memory_mib": MEMORY_MIB},
+                        "sizes": [
+                            {
+                                "cpu": [MIN_CPU, MAX_CPU],
+                                "memory_mib": [MIN_MEMORY_MIB, MAX_MEMORY_MIB],
+                            }
+                        ],
+                        "default_size": {"cpu": DEFAULT_CPU, "memory_mib": DEFAULT_MEMORY_MIB},
+                        # API keys cannot read plan entitlements from Cloud's /me.
+                        "needs": {"sizes": ["above_payg_size", "above_starter_size"]},
+                        "unmet_limits": {
+                            "sizes": {
+                                "above_payg_size": {"cpu": 1, "memory_mib": 2048},
+                                "above_starter_size": {"cpu": 2, "memory_mib": 4096},
+                            }
+                        },
                         "max_lifetime_seconds": MAX_LIFETIME_SECONDS,
                         "default_user": "root",
                     },
                     lifetime_enforced_by="router",
                     lifetime_timer={
                         "enforced_by": "router",
-                        "at_end": ["destroyed"],
-                        "counts_paused_time": False,
+                        "at_end": "destroyed",
+                        "counts_paused_time": True,
                     },
                     images=(Image(IMAGE, True, "Debian with bash and Python 3"),),
                     prices=(
@@ -172,7 +212,7 @@ class BoxLiteProvider(Provider):
     async def create(self, request: CreateRequest, *, idempotency_key: str) -> Sandbox:
         create_key = _replay_key("create", idempotency_key)
         body = _create_body(request)
-        metadata = encode_metadata(request.labels, request.lifetime_seconds or 300)
+        metadata = encode_metadata(request.labels, request.lifetime_seconds, request.resources)
         name = name_for(create_key, metadata)
         body["name"] = name
         boxes = await self._cloud.boxes()
@@ -185,34 +225,41 @@ class BoxLiteProvider(Provider):
                 "unavailable", "BoxLite Cloud did not confirm the sandbox name", outcome="unknown"
             )
         path = await self._cloud.box(sandbox_id)
-        try:
-            current = await self._cloud.document("GET", path)
-        except SpsError as error:
-            if error.code != "not_found":
-                raise
-            return _sandbox(document, dict(request.labels), destroyed=True)
-        if current.get("name") != name or current["box_id"] != sandbox_id:
-            raise SpsError("not_found", "BoxLite sandbox identity changed")
+        current = await self._created_box(path, sandbox_id, name)
         if current["status"] == "configured":
-            current = await self._cloud.document(
-                "POST",
-                path + "/start",
-                headers={"Idempotency-Key": _replay_key("start", idempotency_key)},
-            )
-            if current["status"] != "running":
-                raise SpsError(
-                    "unavailable", "BoxLite Cloud did not start the sandbox", outcome="unknown"
+            try:
+                await self._cloud.request(
+                    "POST",
+                    path + "/start",
+                    headers={"Idempotency-Key": _replay_key("start", idempotency_key)},
                 )
-        if current["status"] == "running":
-            await provision_metadata(self._cloud, path, metadata)
+            except SpsError as error:
+                if error.outcome != "unknown":
+                    raise
+            # A replayed start can describe an earlier state, or its reply can be lost.
+            current = await self._created_box(path, sandbox_id, name)
+        if current["status"] != "running":
+            raise SpsError("unavailable", "BoxLite sandbox is not running", outcome="unknown")
+
+        # The same POST can replay a previously delivered Box. Never delete it on failure.
+        await provision_metadata(self._cloud, path, metadata)
         return _sandbox(current, dict(request.labels))
+
+    async def _created_box(self, path: str, sandbox_id: str, name: str) -> dict[str, Any]:
+        current = await self._cloud.document("GET", path)
+        if current.get("name") != name or current.get("box_id") != sandbox_id:
+            raise SpsError("not_found", "BoxLite sandbox identity changed")
+        return current
+
+    async def _managed_path(self, sandbox_id: str) -> str:
+        path = await self._cloud.box(sandbox_id)
+        _managed_digest(await self._cloud.document("GET", path), sandbox_id)
+        return path
 
     async def get(self, sandbox_id: str) -> Sandbox:
         path = await self._cloud.box(sandbox_id)
         document = await self._cloud.document("GET", path)
-        digest = metadata_digest(document)
-        if digest is None or document["box_id"] != sandbox_id:
-            raise SpsError("not_found", "BoxLite sandbox does not exist")
+        digest = _managed_digest(document, sandbox_id)
         return _sandbox(document, await read_labels(self._cloud, path, digest))
 
     async def list(
@@ -266,8 +313,7 @@ class BoxLiteProvider(Provider):
             # Box existed. Do not send DELETE to an unresolved ID or name.
             await self._cloud.document("GET", path + "/usage")
             return DestroyResult(sandbox_id, "destroyed")
-        if metadata_digest(document) is None or document["box_id"] != sandbox_id:
-            raise SpsError("not_found", "BoxLite sandbox does not exist")
+        _managed_digest(document, sandbox_id)
         await self._cloud.request(
             "DELETE",
             path,
@@ -279,36 +325,42 @@ class BoxLiteProvider(Provider):
 
     async def cost(self, sandbox_id: str, *, created_at: datetime | None = None) -> Cost:
         path = await self._cloud.box(sandbox_id)
-        document = await self._cloud.document("GET", path + "/usage")
-        native_created_at = None
-        if document.get("periods") == []:
-            try:
-                box = await self._cloud.document("GET", path)
-            except SpsError as error:
-                if error.code != "not_found":
-                    raise
-            else:
-                if box["box_id"] == sandbox_id:
-                    native_created_at = timestamp(box["created_at"])
-        return usage_cost(sandbox_id, document, native_created_at=native_created_at)
+        # Check existence first so a deletion during the two reads cannot finalize
+        # a usage snapshot taken before deletion.
+        try:
+            box = await self._cloud.document("GET", path)
+        except SpsError as error:
+            if error.code != "not_found":
+                raise
+            box = None
+        if box is not None:
+            _managed_digest(box, sandbox_id)
+
+        response = await self._cloud.request("GET", path + "/usage")
+        return usage_cost(
+            sandbox_id,
+            response_document(response),
+            box=box,
+            response_date=response.headers.get("Date"),
+        )
 
     async def run(self, sandbox_id: str, request: RunRequest) -> RunResult:
-        return await run(self._cloud, await self._cloud.box(sandbox_id), request)
+        return await run(self._cloud, await self._managed_path(sandbox_id), request)
 
     async def process_start(self, sandbox_id: str, request: ProcessStartRequest) -> Process:
         return await start_process(
-            self._cloud, await self._cloud.box(sandbox_id), sandbox_id, request
+            self._cloud, await self._managed_path(sandbox_id), sandbox_id, request
         )
 
     async def process_output(
         self, sandbox_id: str, process_id: str, *, cursor: str | None = None, wait_ms: int = 0
     ) -> OutputPage:
         return await process_page(
-            self._cloud, await self._cloud.box(sandbox_id), process_id, cursor, wait_ms
+            self._cloud, await self._managed_path(sandbox_id), process_id, cursor, wait_ms
         )
 
     async def files_read(self, sandbox_id: str, path: str) -> FileStream:
-        return await download(self._cloud, await self._cloud.box(sandbox_id), path)
+        return await download(self._cloud, await self._managed_path(sandbox_id), path)
 
     async def files_write(
         self,
@@ -321,4 +373,4 @@ class BoxLiteProvider(Provider):
     ) -> FileInfo:
         if user is not None:
             raise self._unsupported("files.write.user")
-        return await upload(self._cloud, await self._cloud.box(sandbox_id), path, data, size)
+        return await upload(self._cloud, await self._managed_path(sandbox_id), path, data, size)

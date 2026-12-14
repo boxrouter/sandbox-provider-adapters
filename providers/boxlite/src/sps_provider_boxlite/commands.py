@@ -61,10 +61,17 @@ def supervise(stdout, stderr):
     # their own parent exits. Kill them as well when the command times out.
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "could not enable child subreaping")
+    # Popen merges missing cwd and missing executable into the same exception.
+    if request["cwd"] is not None:
+        try:
+            os.chdir(request["cwd"])
+        except FileNotFoundError:
+            sys.exit(44)
+        except (OSError, ValueError):
+            return 126, False, [False, False]
     try:
         child = subprocess.Popen(
             request["argv"],
-            cwd=request["cwd"],
             env={**os.environ, **request["env"]},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             start_new_session=True,
@@ -139,6 +146,8 @@ async def run(cloud: Cloud, box: str, request: RunRequest) -> RunResult:
     try:
         execution = await launch(cloud, box, _RUN, directory, payload)
         status = await wait(cloud, execution, request.timeout_ms / 1000 + 15)
+        if status.get("exit_code") == 44:
+            raise SpsError("not_found", "Working directory does not exist")
         if status.get("exit_code") != 0:
             raise SpsError("provider_error", "BoxLite command supervisor exited unexpectedly")
         result = await read_bytes(cloud, box, directory + "/result.json", 1024)
