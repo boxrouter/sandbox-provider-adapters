@@ -1,0 +1,4 @@
+provider_id: munito
+name: Munito
+spec_version: "1.1"
+base_url: https://api.munito.ai/sandboxes/sps
